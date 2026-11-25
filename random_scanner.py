@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ULTRA-DAST v22.1 – The Unstoppable Pentester Platform
+ULTRA-DAST v.22.2 – The Unstoppable Pentester Platform
 Full implementation with async engine, advanced evasion, second-order injection,
 race conditions, request smuggling, WebSocket/gRPC fuzzing, CVSS 4.0, Burp XML,
 JIRA/Slack alerts, multi‑tab GUI, proxy mode, FP learning, and more.
@@ -41,6 +41,10 @@ import multiprocessing
 import warnings
 import socket
 import logging
+
+# Suppress urllib3 connection pool warnings (these are from target applications, not the scanner)
+logging.getLogger("urllib3").setLevel(logging.ERROR)
+logging.getLogger("urllib3.connectionpool").setLevel(logging.CRITICAL)
 from enum import IntEnum
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Set, Tuple, Any, Union
@@ -249,6 +253,44 @@ def to_normalized_response(resp, url: str = "", elapsed: float = 0.0) -> Normali
             evidence_body = evidence_body.encode('utf-8')
         return NormalizedResponse(status, headers, cookies, body, text, url, elapsed, evidence_body)
 
+    # Handle httpx.Response / requests.Response objects (use status_code, not status)
+    if hasattr(resp, 'status_code') and not hasattr(resp, 'status'):
+        try:
+            status = int(resp.status_code)
+        except Exception:
+            status = 0
+        try:
+            headers = dict(resp.headers)
+        except Exception:
+            headers = {}
+        try:
+            cookies = {k: str(v) for k, v in resp.cookies.items()}
+        except Exception:
+            try:
+                cookies = dict(resp.cookies)
+            except Exception:
+                cookies = {}
+        try:
+            body = resp.content
+            if body is None:
+                body = b''
+            elif isinstance(body, str):
+                body = body.encode('utf-8')
+        except Exception:
+            body = b''
+        try:
+            text = resp.text
+            if text is None:
+                text = ''
+        except Exception:
+            text = body.decode('utf-8', errors='ignore') if body else ''
+        try:
+            url = str(resp.url)
+        except Exception:
+            pass
+        evidence_body = body[:10240] if body else b''
+        return NormalizedResponse(status, headers, cookies, body, text, url, elapsed, evidence_body)
+
     # Handle aiohttp response object
     if hasattr(resp, 'status'):
         # Handle both int status and callable status (some aiohttp versions)
@@ -334,6 +376,7 @@ def to_normalized_response(resp, url: str = "", elapsed: float = 0.0) -> Normali
         return NormalizedResponse(status, headers, cookies, body, text, url, elapsed, evidence_body)
 
     # Fallback for unknown types
+    logging.warning(f"to_normalized_response: unrecognized response type {type(resp).__name__} (module: {type(resp).__module__}), returning status 0")
     return NormalizedResponse(0, {}, {}, b'', '', url, elapsed, b'')
 
 # Maturity Level Enum - Centralized definition for safety controls
@@ -1641,8 +1684,8 @@ class HTTP2Client:
             else:
                 # Use aiohttp for HTTP/1.1 (faster than httpx for HTTP/1.1)
                 connector = aiohttp.TCPConnector(
-                    limit=self.max_concurrent_streams * 2,  # Double limit for better performance
-                    limit_per_host=self.max_concurrent_streams,
+                    limit=self.max_concurrent_streams * 4,  # Increased to prevent pool full warnings
+                    limit_per_host=self.max_concurrent_streams * 2,  # Increased per-host limit
                     force_close=False,
                     enable_cleanup_closed=True,
                     ttl_dns_cache=300,  # Cache DNS for 5 minutes
@@ -6672,12 +6715,28 @@ class BrowserAuthHelper:
             # Configure Chrome options
             chrome_options = Options()
             if self.headless:
-                chrome_options.add_argument('--headless')
+                chrome_options.add_argument('--headless=new')
             chrome_options.add_argument('--no-sandbox')
             chrome_options.add_argument('--disable-dev-shm-usage')
-            
-            # Initialize driver
-            self.driver = webdriver.Chrome(options=chrome_options)
+            chrome_options.add_argument('--disable-gpu')
+            chrome_options.add_argument('--disable-gpu-compositing')
+            chrome_options.add_argument('--disable-gpu-process-crash-reporting')
+            chrome_options.add_argument('--disable-software-rasterizer')
+            chrome_options.add_argument('--disable-webgl')
+            chrome_options.add_argument('--disable-webgl2')
+            chrome_options.add_argument('--disable-accelerated-2d-canvas')
+            chrome_options.add_argument('--disable-accelerated-video-decode')
+            chrome_options.add_argument('--no-first-run')
+            chrome_options.add_argument('--no-default-browser-check')
+            chrome_options.add_experimental_option("excludeSwitches", ["enable-logging", "enable-automation"])
+            chrome_options.add_experimental_option('useAutomationExtension', False)
+
+            # Initialize driver with Service for Windows compatibility
+            from selenium.webdriver.chrome.service import Service as ChromeService
+            service = ChromeService()
+            if sys.platform == 'win32':
+                service.creation_flags = 0x08000000  # CREATE_NO_WINDOW on Windows
+            self.driver = webdriver.Chrome(service=service, options=chrome_options)
             
             # Navigate to auth URL
             self.driver.get(auth_url)
@@ -7167,6 +7226,8 @@ class ScannerComponent:
                 await self.vulnerability_callback(vuln)
             else:
                 self.vulnerability_callback(vuln)
+        else:
+            logging.warning(f"vulnerability_callback is None in {self.__class__.__name__} - finding not reported: {vuln.get('type')} at {vuln.get('url')}")
 
 # ============================================================================
 # OAUTH FLOW TESTER - Issue U13 Fix
@@ -9209,6 +9270,8 @@ class SharedEngineMixin(SessionUtilsMixin, GRPCUtilsMixin):
                 await self.vulnerability_callback(vuln)
             else:
                 self.vulnerability_callback(vuln)
+        else:
+            logging.warning(f"vulnerability_callback is None in {self.__class__.__name__} - finding not reported: {vuln.get('type')} at {vuln.get('url')}")
 
 # ---------------------------------------------------------------------
 # UNIFIED BROWSER INTERFACE PROTOCOL - Issue T11 Fix
@@ -9857,7 +9920,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoAlertPresentException, WebDriverException
+from selenium.common.exceptions import TimeoutException, NoAlertPresentException, WebDriverException, StaleElementReferenceException
 
 # Optional library import with error handling
 MISSING_LIBRARIES = []
@@ -22783,8 +22846,6 @@ class SessionStateManager:
         try:
             loop = get_loop()
             renewal_task = loop.create_task(self.renew_session(session_id, scanner_instance))
-        except Exception as e:
-            logging.error(f"Error: {e}")
 
             # Add callback to handle completion
             def renewal_callback(task):
@@ -23694,21 +23755,23 @@ class AsyncSession:
         if not http2_enabled or not self.use_httpx:
             # HTTP/1.1 with connection pooling
             self.connector = aiohttp.TCPConnector(
-                limit=500,
-                limit_per_host=max_streams,
+                limit=1000,  # Increased from 500 to prevent pool full warnings
+                limit_per_host=max_streams * 2,  # Increased per-host limit
                 force_close=False,  # Keep connections alive for performance
                 ssl=ssl_context,
-                enable_cleanup_closed=True
+                enable_cleanup_closed=True,
+                ttl_dns_cache=300  # Cache DNS for 5 minutes
             )
             http_version = "1.1"
             logging.info(f"HTTP/1.1 support enabled with aiohttp (max {max_streams} concurrent streams per host)")
         elif not http2_enabled:
             # HTTP/1.1 with connection pooling
             self.connector = aiohttp.TCPConnector(
-                limit=500,
+                limit=1000,  # Increased from 500 to prevent pool full warnings
                 force_close=True,  # Close connections to prevent idle connection issues
                 ssl=ssl_context,
-                enable_cleanup_closed=True
+                enable_cleanup_closed=True,
+                ttl_dns_cache=300  # Cache DNS for 5 minutes
             )
             http_version = "1.1"
             logging.info("HTTP/1.1 mode (HTTP/2 disabled)")
@@ -25609,10 +25672,23 @@ class JSRenderDriver:
     
     def create(self):
         opts = Options()
-        opts.add_argument("--headless")
+        opts.add_argument("--headless=new")
         opts.add_argument("--no-sandbox")
         opts.add_argument("--disable-dev-shm-usage")
-        opts.add_experimental_option("excludeSwitches", ["enable-logging"])
+        opts.add_argument("--disable-gpu")
+        opts.add_argument("--disable-software-rasterizer")
+        opts.add_argument("--disable-gpu-compositing")
+        opts.add_argument("--disable-gpu-process-crash-reporting")
+        opts.add_argument("--disable-extensions")
+        opts.add_argument("--disable-software-rasterizer")
+        opts.add_argument("--disable-webgl")
+        opts.add_argument("--disable-webgl2")
+        opts.add_argument("--disable-accelerated-2d-canvas")
+        opts.add_argument("--disable-accelerated-video-decode")
+        opts.add_argument("--no-first-run")
+        opts.add_argument("--no-default-browser-check")
+        opts.add_experimental_option("excludeSwitches", ["enable-logging", "enable-automation"])
+        opts.add_experimental_option('useAutomationExtension', False)
         
         # Enable performance logging for WebSocket event capture
         opts.set_capability("goog:loggingPrefs", {"performance": "ALL"})
@@ -25642,7 +25718,16 @@ class JSRenderDriver:
             opts.proxy = proxy
                 
         try:
-            self.driver = webdriver.Chrome(options=opts)
+            # Use Service to ensure ChromeDriver is properly managed
+            from selenium.webdriver.chrome.service import Service
+            from selenium.webdriver.chrome.service import Service as ChromeService
+
+            # Create ChromeService with proper configuration
+            service = ChromeService()
+            if sys.platform == 'win32':
+                service.creation_flags = 0x08000000  # CREATE_NO_WINDOW on Windows to prevent console window
+
+            self.driver = webdriver.Chrome(service=service, options=opts)
             self.driver.set_page_load_timeout(30)  # Increased from 15.0 to 30 seconds
             self.driver.implicitly_wait(10)  # Add implicit wait for element finding
             self.driver.set_script_timeout(20)  # Add script timeout for JavaScript execution
@@ -25932,8 +26017,10 @@ class JSRenderDriver:
                     a = self.driver.switch_to.alert
                     alerts.append(a.text)
                     a.accept()
-            except NoAlertPresentException as e:
-                logging.error(f"No alert present: {e}")
+            except NoAlertPresentException:
+                pass  # No alert present is the normal exit condition
+            except Exception as e:
+                logging.debug(f"Alert check error: {e}")
         return alerts
     def execute_js(self, script: str) -> Any:
         """
@@ -26293,7 +26380,7 @@ class JSRenderDriver:
                     logging.info(f"Route Discovery Engine discovered {len(discovered_routes)} routes")
                     
                     # Add discovered routes to clicked set and return them
-                    for route in discovered_routes[:max_routes]:
+                    for route in list(discovered_routes)[:max_routes]:
                         if route not in self.spa_routes_clicked:
                             self.spa_routes_clicked.add(route)
                             clicked.append(route)
@@ -26348,58 +26435,120 @@ class JSRenderDriver:
             if self.human_like_behavior and random.random() < 0.5:  # 50% chance to use cursor path simulation
                 self._simulate_cursor_path(spa_links[:min(10, len(spa_links))])
             
+            # Snapshot hrefs while elements are fresh: SPA navigation detaches
+            # stored WebElement references, so each link is re-resolved at click time.
+            spa_targets = []
+            seen_targets = set()
             for link in spa_links[:max_routes]:
                 try:
                     href = link.get_attribute('href')
-                    if href and href not in self.spa_routes_clicked:
-                        previous_url = self.driver.current_url
-                        
-                        # Use human-like click if enabled, otherwise direct click
-                        if self.human_like_behavior:
-                            if self._human_like_click(link, wait_for_navigation=False):
-                                self.spa_routes_clicked.add(href)
-                                clicked.append(href)
-                                self.log(f"Clicked SPA route: {href}")
-                                
-                                # Wait for router navigation and network requests
-                                self._wait_for_router_navigation()
-                                self._wait_for_network_idle()
-                                self._wait_for_dynamic_content()
-                                
-                                # Random scroll between clicks to simulate reading
-                                if random.random() < 0.3:
-                                    scroll_dir = random.choice(['up', 'down'])
-                                    self._natural_scroll(random.randint(50, 200), scroll_dir)
-                        else:
-                            # Fallback to original behavior with enhanced waiting
-                            self.driver.execute_script("arguments[0].click();", link)
-                            try:
-                                loop = asyncio.get_running_loop()
-                                loop.run_in_executor(None, time.sleep, 0.3)
-                            except RuntimeError:
-                                # No running loop, use blocking sleep
-                                time.sleep(0.3)  # Small delay for basic animation
-                            
+                    if href and href not in seen_targets and href not in self.spa_routes_clicked:
+                        seen_targets.add(href)
+                        spa_targets.append(href)
+                except StaleElementReferenceException:
+                    continue
+                except Exception as e:
+                    logging.error(e)
+
+            for href in spa_targets:
+                try:
+                    if href in self.spa_routes_clicked:
+                        continue
+                    link = self._find_link_element_by_href(href)
+                    if link is None:
+                        continue
+                    previous_url = self.driver.current_url
+
+                    # Use human-like click if enabled, otherwise direct click
+                    if self.human_like_behavior:
+                        if self._human_like_click(link, wait_for_navigation=False):
+                            self.spa_routes_clicked.add(href)
+                            clicked.append(href)
+                            self.log(f"Clicked SPA route: {href}")
+
                             # Wait for router navigation and network requests
                             self._wait_for_router_navigation()
                             self._wait_for_network_idle()
                             self._wait_for_dynamic_content()
-                            
-                            self.spa_routes_clicked.add(href)
-                            clicked.append(href)
-                            self.log(f"Clicked SPA route: {href}")
-                            
-                            # Check if URL actually changed (router navigation)
-                            current_url = self.driver.current_url
-                            if current_url != previous_url:
-                                logging.info(f"Router navigation detected: {previous_url} -> {current_url}")
+
+                            # Random scroll between clicks to simulate reading
+                            if random.random() < 0.3:
+                                scroll_dir = random.choice(['up', 'down'])
+                                self._natural_scroll(random.randint(50, 200), scroll_dir)
+                    else:
+                        # Fallback to original behavior with enhanced waiting
+                        self.driver.execute_script("arguments[0].click();", link)
+                        try:
+                            loop = asyncio.get_running_loop()
+                            loop.run_in_executor(None, time.sleep, 0.3)
+                        except RuntimeError:
+                            # No running loop, use blocking sleep
+                            time.sleep(0.3)  # Small delay for basic animation
+
+                        # Wait for router navigation and network requests
+                        self._wait_for_router_navigation()
+                        self._wait_for_network_idle()
+                        self._wait_for_dynamic_content()
+
+                        self.spa_routes_clicked.add(href)
+                        clicked.append(href)
+                        self.log(f"Clicked SPA route: {href}")
+
+                        # Check if URL actually changed (router navigation)
+                        current_url = self.driver.current_url
+                        if current_url != previous_url:
+                            logging.info(f"Router navigation detected: {previous_url} -> {current_url}")
+                except StaleElementReferenceException:
+                    logging.debug(f"SPA link went stale before click: {href}")
+                    continue
                 except Exception as e:
                     logging.error(f"SPA click error: {e}")
             return clicked
         except Exception as e:
             logging.error(f"SPA route clicking error: {e}")
             return clicked
-    
+
+    def _find_link_element_by_href(self, href: str):
+        """
+        Re-resolve an anchor element by href, traversing Shadow DOM.
+
+        Stored WebElement references go stale after SPA navigations, so links
+        are re-located fresh at click time.
+
+        Args:
+            href: href value as returned by WebElement.get_attribute('href')
+
+        Returns:
+            WebElement or None
+        """
+        if not self.driver or not href:
+            return None
+        script = """
+        function search(root, target) {
+            var links = root.querySelectorAll('a[href]');
+            for (var i = 0; i < links.length; i++) {
+                var el = links[i];
+                if (el.href === target || el.getAttribute('href') === target) {
+                    return el;
+                }
+            }
+            var all = root.querySelectorAll('*');
+            for (var j = 0; j < all.length; j++) {
+                if (all[j].shadowRoot) {
+                    var found = search(all[j].shadowRoot, target);
+                    if (found) return found;
+                }
+            }
+            return null;
+        }
+        return search(document, arguments[0]);
+        """
+        try:
+            return self.driver.execute_script(script, href)
+        except Exception as e:
+            logging.debug(f"Error re-resolving link {href}: {e}")
+            return None
+
     def test_client_side_path_traversal(self, url: str) -> List[Dict[str, Any]]:
         """
         Test for client-side path traversal in SPA route handlers.
@@ -27007,14 +27156,14 @@ class JSRenderDriver:
             # JavaScript to wait for dynamic Shadow DOM creation
             wait_script = """
             var callback = arguments[arguments.length - 1];
-            const initialShadowCount = document.querySelectorAll('*').filter(el => el.shadowRoot).length;
+            const initialShadowCount = Array.from(document.querySelectorAll('*')).filter(el => el.shadowRoot).length;
             let checkCount = 0;
             const maxChecks = 20;
             const checkInterval = 100; // 100ms
             
             const checkForNewShadow = () => {
                 checkCount++;
-                const currentShadowCount = document.querySelectorAll('*').filter(el => el.shadowRoot).length;
+                const currentShadowCount = Array.from(document.querySelectorAll('*')).filter(el => el.shadowRoot).length;
                 
                 if (currentShadowCount > initialShadowCount || checkCount >= maxChecks) {
                     callback(currentShadowCount);
@@ -27026,7 +27175,7 @@ class JSRenderDriver:
             checkForNewShadow();
             """
             
-            self.driver.set_script_timeout(timeout * 1000)
+            self.driver.set_script_timeout(timeout + 5)
             shadow_count = self.driver.execute_async_script(wait_script)
             logging.info(f"Dynamic Shadow DOM check completed. Found {shadow_count} shadow roots")
             
@@ -27081,7 +27230,7 @@ class JSRenderDriver:
             checkUrlStability();
             """
             
-            self.driver.set_script_timeout(timeout * 1000)
+            self.driver.set_script_timeout(timeout + 5)
             result = self.driver.execute_async_script(router_wait_script, timeout)
             logging.info(f"Router navigation completed. Stable: {result['stable']}, URL: {result['url']}, Duration: {result['duration']}ms")
             
@@ -27140,7 +27289,7 @@ class JSRenderDriver:
             checkNetworkIdle();
             """
             
-            self.driver.set_script_timeout(timeout * 1000)
+            self.driver.set_script_timeout(timeout + 5)
             result = self.driver.execute_async_script(network_wait_script, timeout, idle_timeout)
             logging.info(f"Network idle completed. Idle: {result['idle']}, Duration: {result['duration']}ms, Recent requests: {result['recentRequests']}")
             
@@ -27197,7 +27346,7 @@ class JSRenderDriver:
             checkDomStability();
             """
             
-            self.driver.set_script_timeout(timeout * 1000)
+            self.driver.set_script_timeout(timeout + 5)
             result = self.driver.execute_async_script(dom_wait_script, timeout)
             logging.info(f"Dynamic content rendered. Stable: {result['stable']}, Duration: {result['duration']}ms, HTML length: {result['htmlLength']}")
             
@@ -27477,6 +27626,11 @@ class JSRenderDriver:
             # Click a subset of Shadow DOM elements
             for i, element in enumerate(shadow_elements[:max_clicks]):
                 try:
+                    element.tag_name  # probe: raises if the element went stale
+                except StaleElementReferenceException:
+                    logging.debug(f"Shadow DOM element {i} went stale, skipping")
+                    continue
+                try:
                     # Get element info before clicking
                     element_text = element.text
                     element_tag = element.tag_name
@@ -27509,6 +27663,8 @@ class JSRenderDriver:
                         discovered_routes.append(current_url)
                         logging.info(f"Discovered new route: {current_url}")
                         
+                except StaleElementReferenceException:
+                    logging.debug(f"Shadow DOM element {i} went stale during click")
                 except Exception as e:
                     logging.error(f"Error clicking Shadow DOM element {i}: {e}")
                     
@@ -27570,6 +27726,8 @@ class JSRenderDriver:
                     # No running loop, use blocking sleep
                     time.sleep(step_duration)
                 
+        except StaleElementReferenceException:
+            logging.debug("Human-like mouse movement skipped: stale element")
         except Exception as e:
             logging.error(f"Human-like mouse movement error: {e}")
     
@@ -27687,6 +27845,9 @@ class JSRenderDriver:
             
             return True
             
+        except StaleElementReferenceException:
+            logging.debug("Human-like click skipped: stale element")
+            return False
         except Exception as e:
             logging.error(f"Human-like click error: {e}")
             return False
@@ -27716,8 +27877,10 @@ class JSRenderDriver:
                 # Scroll occasionally during navigation
                 if i > 0 and random.random() < 0.2:
                     scroll_direction = random.choice(['up', 'down'])
-                    self._natural_scroll(random.randint(50, 15.00), scroll_direction)
+                    self._natural_scroll(random.randint(15, 50), scroll_direction)
                     
+        except StaleElementReferenceException:
+            logging.debug("Cursor path simulation stopped: stale element")
         except Exception as e:
             logging.error(f"Cursor path simulation error: {e}")
     
@@ -27812,6 +27975,9 @@ class JSRenderDriver:
             
             return True
             
+        except StaleElementReferenceException:
+            logging.debug("Human-like typing skipped: stale element")
+            return False
         except Exception as e:
             logging.error(f"Human-like typing error: {e}")
             return False
@@ -34912,7 +35078,8 @@ class PlaywrightJSRenderDriver:
             # Launch browser with proxy if configured
             launch_options = {
                 'headless': self.headless,
-                'proxy': proxy_config
+                'proxy': proxy_config,
+                'args': ['--disable-gpu', '--disable-software-rasterizer']
             }
             
             # Remove None values from launch options
@@ -36819,7 +36986,7 @@ class PlaywrightJSRenderDriver:
                     logging.info(f"Route Discovery Engine discovered {len(discovered_routes)} routes")
                     
                     # Add discovered routes to clicked set and return them
-                    for route in discovered_routes[:max_routes]:
+                    for route in list(discovered_routes)[:max_routes]:
                         if route not in self.spa_routes_clicked:
                             self.spa_routes_clicked.add(route)
                             clicked.append(route)
@@ -38620,6 +38787,16 @@ class ValidationEngine(SharedEngineMixin):
             logging.info(f"Inconclusive finding added to Gray Zone: {vuln_type} at {url}")
 
         # Persist only via add_finding(ValidationResult) — no raw-dict / append fallback (Issue #2)
+        if not hasattr(self, 'reporting_engine') or self.reporting_engine is None:
+            logging.error(f"ValidationEngine.reporting_engine is not set - cannot persist validated finding: {vuln_type} at {url}")
+            # Still emit to GUI so the finding is visible even without DB persistence
+            if hasattr(self, 'signals') and hasattr(self.signals, 'finding'):
+                try:
+                    self.signals.finding.emit(vuln)
+                    logging.info(f"Emitted validated finding to GUI (reporting_engine unavailable): {vuln_type} at {url}")
+                except Exception as emit_error:
+                    logging.error(f"Failed to emit finding to GUI: {emit_error}")
+            return vuln
         if hasattr(self, 'reporting_engine') and self.reporting_engine:
             try:
                 vuln_id = self.reporting_engine.add_finding(ValidationResult.from_finding(vuln))
@@ -52370,21 +52547,31 @@ class CrawlerEngine:
         use_disk_storage = self.config.get('use_disk_storage', True)
         if use_disk_storage:
             storage_db = self.config.get('storage_db', 'url_storage.db')
-            self.url_storage = DiskBasedURLStorage(storage_db)
-            
-            # Clear storage from previous scans if requested
-            clear_storage = self.config.get('clear_storage_on_start', False)
-            if clear_storage:
-                self.url_storage.clear_storage()
-            
-            # Maintain small in-memory cache for frequently accessed URLs
-            self.visited_urls_cache: Set[str] = set()
-            self.crawled_pages_cache: List[Dict[str, Any]] = []
-            self.parameter_cache_list: List[Dict[str, Any]] = []
-            # For compatibility with existing code, provide lightweight wrappers
-            self.visited_urls = self.visited_urls_cache
-            self.crawled_pages = self.crawled_pages_cache
-            self.parameters = self.parameter_cache_list
+            try:
+                self.url_storage = DiskBasedURLStorage(storage_db)
+                
+                # Clear storage from previous scans if requested
+                clear_storage = self.config.get('clear_storage_on_start', False)
+                if clear_storage:
+                    self.url_storage.clear_storage()
+                
+                # Maintain small in-memory cache for frequently accessed URLs
+                self.visited_urls_cache: Set[str] = set()
+                self.crawled_pages_cache: List[Dict[str, Any]] = []
+                self.parameter_cache_list: List[Dict[str, Any]] = []
+                # For compatibility with existing code, provide lightweight wrappers
+                self.visited_urls = self.visited_urls_cache
+                self.crawled_pages = self.crawled_pages_cache
+                self.parameters = self.parameter_cache_list
+                
+                logging.info(f"Disk-based URL storage initialized successfully: {storage_db}")
+            except Exception as e:
+                logging.error(f"Failed to initialize DiskBasedURLStorage: {e}. Falling back to in-memory storage.")
+                self.url_storage = None
+                self.visited_urls: Set[str] = set()
+                self.crawled_pages: List[Dict[str, Any]] = []
+                self.parameters: List[Dict[str, Any]] = []
+                use_disk_storage = False  # Disable disk storage since it failed
         else:
             # Fallback to in-memory storage for small scans
             self.url_storage = None
@@ -52415,6 +52602,34 @@ class CrawlerEngine:
         # Note: AdvancedTaintTracker is defined later in this file, so we'll initialize it lazily
         self.taint_tracking_enabled = self.config.get('taint_tracking_enabled', True)
         self.taint_tracker = None  # Will be initialized lazily when needed
+
+        # Initialize bloom filter for parameter deduplication
+        self.parameters_bloom_filter: Set[str] = set()
+
+        # Initialize bloom filters for URL and parameter deduplication
+        self.url_bloom_filter: Set[str] = set()
+        self.param_bloom_filter: Set[str] = set()
+        self.bloom_filter_max_size: int = 100000
+
+        # async_session will be set later by the parent OmegaDAST class
+        self.async_session: Optional[Any] = None
+
+        # cache_enabled for request caching
+        self.cache_enabled: bool = True
+
+        # Proxy configuration (will be set by parent OmegaDAST class)
+        self.proxy_pool: Optional[Any] = None
+        self.proxy_rotator: Optional[Any] = None
+
+        # HTTP/2 and HTTP/3 clients (will be set by parent OmegaDAST class)
+        self.http2_client: Optional[Any] = None
+        self.http3_client: Optional[Any] = None
+
+        # Request cache (will be set by parent OmegaDAST class)
+        self.request_cache: Optional[Any] = None
+
+        # Session ID for cookie tracking with sticky sessions (will be set by parent OmegaDAST class)
+        self.session_id: Optional[str] = None
     
     def _add_to_visited(self, url: str, depth: int = 0, discovery_source: str = 'html') -> bool:
         """Add URL to visited storage (disk or memory)"""
@@ -52544,6 +52759,9 @@ class CrawlerEngine:
                     'param': param,
                     'type': param_type
                 })
+            # Log parameter extraction periodically (every 100th parameter to avoid spam)
+            if len(self.parameter_cache_list) % 100 == 1:
+                logging.info(f"Parameter extraction progress: {len(self.parameter_cache_list)} parameters cached (disk storage)")
         elif not self.use_disk_storage:
             # Only use in-memory storage when explicitly not using disk storage
             if not any(p['url'] == url and p['method'] == method and p['param'] == param for p in self.parameters):
@@ -52553,6 +52771,9 @@ class CrawlerEngine:
                     'param': param,
                     'type': param_type
                 })
+                # Log parameter extraction periodically (every 100th parameter to avoid spam)
+                if len(self.parameters) % 100 == 1:
+                    logging.info(f"Parameter extraction progress: {len(self.parameters)} parameters extracted (in-memory storage)")
         else:
             # Disk storage is expected but not available - log warning
             logging.error(f"Disk storage expected but url_storage not available for parameter: {param} on {url}")
@@ -52574,9 +52795,15 @@ class CrawlerEngine:
             for param in self.parameters:
                 yield param
         else:
-            # Disk storage is expected but not available - log warning and return empty iterator
-            logging.error("Disk storage expected but url_storage not available for parameters iterator")
-            return
+            # Disk storage is expected but url_storage is unavailable - fall back to in-memory cache
+            logging.warning("Disk storage expected but url_storage not available for parameters iterator, falling back to in-memory cache")
+            # Fall back to in-memory parameter cache if available
+            if hasattr(self, 'parameter_cache_list'):
+                for param in self.parameter_cache_list:
+                    yield param
+            else:
+                logging.error("Both disk storage and in-memory cache unavailable for parameters iterator")
+                return
     
     def get_storage_stats(self) -> Dict[str, Any]:
         """Get storage statistics"""
@@ -54319,7 +54546,7 @@ class SessionManager:
                     get_resp = await self.async_session.request('GET', url, allow_redirects=False,
                         timeout=ClientTimeout(total=DEFAULT_REQUEST_TIMEOUT, connect=DEFAULT_CONNECT_TIMEOUT, sock_read=DEFAULT_SOCK_READ_TIMEOUT))
                     if get_resp and response_status(get_resp) == 200:
-                        html = await get_resp.text()
+                        html = get_resp.text
                         response_headers = dict(get_resp.headers)
                         await session_manager.extract_csrf_tokens_from_html(session_id, url, html, response_headers)
                         logging.debug(f"[CSRF] Fetched and extracted CSRF tokens for {url}")
@@ -54466,7 +54693,7 @@ class SessionManager:
                 response_text = None
                 if session_manager and session_id and method.upper() == 'GET' and resp and response_status(resp) == 200:
                     try:
-                        response_text = await resp.text()
+                        response_text = resp.text
                         response_headers = dict(resp.headers)
                         await session_manager.extract_csrf_tokens_from_html(session_id, url, response_text, response_headers)
                         logging.debug(f"[CSRF] Extracted CSRF tokens from GET response for {url}")
@@ -54480,7 +54707,7 @@ class SessionManager:
                         # Get response text if not already retrieved
                         if response_text is None:
                             try:
-                                response_text = await resp.text()
+                                response_text = resp.text
                             except Exception:
                                 # If text can't be read, skip caching
                                 response_text = None
@@ -55082,21 +55309,54 @@ class ReportingEngine:
 
         Requires a ValidationResult object — raw finding dicts are rejected so
         ValidationEngine / ProofOfExploitationEngine cannot be bypassed.
+        Emergency fallback: raw dicts are auto-wrapped with minimal validation data
+        (marked validation_status='emergency_fallback') instead of being lost.
         """
         if not isinstance(validation_result, ValidationResult):
-            # Emit rejected_finding signal for debugging (Issue 3 fix)
-            finding_dict = validation_result if isinstance(validation_result, dict) else {}
-            finding_dict['rejection_reason'] = 'ValidationResult gate rejection (not a ValidationResult object)'
-            if hasattr(self.signals, 'rejected_finding'):
+            # Emergency fallback: try to auto-wrap raw dicts with minimal validation data
+            if isinstance(validation_result, dict):
+                logging.warning(f"Emergency fallback: auto-wrapping raw dict as ValidationResult for: {validation_result.get('type')}")
+                # Create minimal validation_results so ValidationResult can be constructed
+                if not isinstance(validation_result.get('validation_results'), dict) or not validation_result.get('validation_results'):
+                    validation_result['validation_results'] = {
+                        'validation_status': 'emergency_fallback',
+                        'final_confidence': validation_result.get('confidence', 0),
+                        'validation_1_original': {'skipped': True, 'reason': 'emergency_fallback'},
+                        'emergency_wrapped': True
+                    }
+                if not validation_result.get('validation_results', {}).get('validation_status'):
+                    validation_result['validation_results']['validation_status'] = 'emergency_fallback'
+                validation_result.setdefault('validated', False)
                 try:
-                    self.signals.rejected_finding.emit(finding_dict)
-                except Exception as e:
-                    logging.error(f"Failed to emit rejected_finding signal: {e}")
-            raise TypeError(
-                "ReportingEngine.add_finding requires a ValidationResult object; "
-                f"raw {type(validation_result).__name__} findings are rejected. "
-                "Run validation first, then wrap with ValidationResult.from_finding()."
-            )
+                    validation_result = ValidationResult.from_finding(validation_result)
+                except (ValueError, TypeError) as e:
+                    # Still failed, emit rejected signal
+                    finding_dict = validation_result if isinstance(validation_result, dict) else {}
+                    finding_dict['rejection_reason'] = f'ValidationResult gate rejection (auto-wrap failed): {e}'
+                    if hasattr(self.signals, 'rejected_finding'):
+                        try:
+                            self.signals.rejected_finding.emit(finding_dict)
+                        except Exception as emit_err:
+                            logging.error(f"Failed to emit rejected_finding signal: {emit_err}")
+                    raise TypeError(
+                        "ReportingEngine.add_finding requires a ValidationResult object; "
+                        f"raw {type(validation_result).__name__} findings are rejected. "
+                        "Run validation first, then wrap with ValidationResult.from_finding()."
+                    )
+            else:
+                # Not a dict either, reject
+                finding_dict = validation_result if isinstance(validation_result, dict) else {}
+                finding_dict['rejection_reason'] = 'ValidationResult gate rejection (not a ValidationResult object)'
+                if hasattr(self.signals, 'rejected_finding'):
+                    try:
+                        self.signals.rejected_finding.emit(finding_dict)
+                    except Exception as emit_err:
+                        logging.error(f"Failed to emit rejected_finding signal: {emit_err}")
+                raise TypeError(
+                    "ReportingEngine.add_finding requires a ValidationResult object; "
+                    f"raw {type(validation_result).__name__} findings are rejected. "
+                    "Run validation first, then wrap with ValidationResult.from_finding()."
+                )
         vuln = validation_result.to_finding_dict()
         return self._persist_or_update_vulnerability(vuln)
 
@@ -55202,6 +55462,15 @@ class ReportingEngine:
                             self._failed_vulnerabilities_queue = []
                         self._failed_vulnerabilities_queue.append(vuln)
                         logging.warning(f"Vulnerability queued for retry (queue size: {len(self._failed_vulnerabilities_queue)})")
+                        
+                        # Mark as pending_save and emit to GUI (user choice: show with flag)
+                        vuln['pending_save'] = True
+                        if hasattr(self.signals, 'finding'):
+                            try:
+                                self.signals.finding.emit(vuln)
+                                logging.info(f"Emitted finding to GUI with pending_save flag: {vuln.get('type')}")
+                            except Exception as emit_error:
+                                logging.error(f"Failed to emit pending_save finding: {emit_error}")
                         return None
         
         # Increment findings counter and periodically retry failed vulnerabilities (Issue S35)
@@ -55219,19 +55488,11 @@ class ReportingEngine:
             vuln = self._enhance_with_cve_templates(vuln)
 
         # Emit signal for GUI display with enhanced error handling
-        # Always emit for ALL findings to ensure complete GUI reporting:
+        # Always emit ALL findings to ensure complete GUI reporting:
         # - New findings (existing_id is None)
-        # - Updated findings (skip_duplicate is True)
-        # - Validated findings (validated is True)
-        # - Gray zone findings (gray_zone is True)
-        # - False positives (false_positive is True)
-        should_emit = (
-            not existing_id or
-            skip_duplicate or
-            vuln.get('validated', False) or
-            vuln.get('gray_zone', False) or
-            vuln.get('false_positive', False)
-        )
+        # - Updated findings (existing_id is not None) - ALWAYS emit updates
+        # Per user decision: always update GUI for any changes to existing findings
+        should_emit = True
         if hasattr(self.signals, 'finding') and should_emit:
             try:
                 self.signals.finding.emit(vuln)
@@ -55246,6 +55507,13 @@ class ReportingEngine:
             logging.info(f"Finding: {vuln}")
         return vuln_id
     
+    def refresh_cache(self):
+        """Force refresh the vulnerabilities cache from disk storage."""
+        with self._vulnerabilities_cache_lock:
+            self._vulnerabilities_cache = self.vulnerability_storage.get_all_vulnerabilities()
+            self._vulnerabilities_cache_dirty = False
+            logging.debug("Vulnerabilities cache force-refreshed")
+
     def _enhance_with_cve_templates(self, vuln):
         """
         Enhance vulnerability data with information from CVE templates.
@@ -58918,10 +59186,11 @@ class InjectionEngine(SharedEngineMixin):
             # Optionally stop scan if too many failures occur (configurable threshold)
             max_failure_rate = self.config.get('max_multiprocessing_failure_rate', 0.5)  # Default 50%
             if failure_rate > max_failure_rate:
-                error_msg = f"Multiprocessing scan stopped: Failure rate {failure_rate:.1%} exceeds threshold {max_failure_rate:.1%}"
-                logging.error(error_msg)
+                error_msg = f"Multiprocessing failure rate {failure_rate:.1%} exceeds threshold {max_failure_rate:.1%}, falling back to standard async testing"
+                logging.warning(error_msg)
                 self.log(error_msg)
-                return  # Stop the scan early
+                # Don't return - fall through to continue with results we got
+                # The tests that failed won't have results, but subsequent tests will still run
             
             # Process results through canonical detection pipeline
             for result in results:
@@ -59788,7 +60057,12 @@ class InjectionEngine(SharedEngineMixin):
             
             for vuln_type, payloads in PAYLOADS.items():
                 if self.stop_event.is_set(): return
-                if isinstance(payloads, dict) or isinstance(payloads[0], tuple) or vuln_type in ("JWT", "Cloud", "RaceCondition", "gRPC", "WebSocket"):
+                # Only skip complex payload types when using multiprocessing (dict/tuple payloads require special handling)
+                # The special types (JWT, Cloud, RaceCondition, gRPC, WebSocket) have dedicated test methods outside this loop
+                is_using_multiprocessing = self.config.get('enable_multiprocessing', True) and self.multiprocessing_scanner and self.multiprocessing_scanner.workers_started
+                if is_using_multiprocessing and (isinstance(payloads, dict) or isinstance(payloads[0], tuple)):
+                    continue
+                if vuln_type in ("JWT", "Cloud", "RaceCondition", "gRPC", "WebSocket"):
                     continue
                 
                 # Issue C2 fix: Skip vulnerability types not relevant to this parameter type
@@ -60738,31 +61012,33 @@ class InjectionEngine(SharedEngineMixin):
                     return
                 param = parameters_list[0]
         except Exception as e:
-            logging.error(f"Error: {e}")
+            logging.error(f"Error getting parameter for IMDSv2 SSRF test: {e}")
+            return
 
+        try:
             # Send IMDSv2 token request payload to target
             imdsv2_token_payload = "http://169.254.169.254/latest/api/token"
             token_resp = await self._send_injection(param, imdsv2_token_payload)
-            
+
             if token_resp:
                 body_lower = get_response_text(token_resp).lower()
-                
+
                 # Check if response contains IMDSv2 token indicators
                 # A successful SSRF would return the token or related metadata
                 token_indicators = ['iam/security-credentials', 'ami-id', 'instance-id', 'local-hostname']
                 has_token_evidence = any(indicator in body_lower for indicator in token_indicators)
-                
+
                 # Require at least two AWS metadata keys with proper structure to avoid false positives
                 # This prevents matching documentation pages or blog posts that mention AWS
                 credential_keys = ['accesskeyid', 'secretaccesskey', 'token', 'code', 'expiration']
                 metadata_keys = ['instance-id', 'ami-id']
-                
+
                 credential_matches = sum(1 for key in credential_keys if key in body_lower)
                 metadata_matches = sum(1 for key in metadata_keys if key in body_lower)
-                
+
                 # Require either 2+ credential keys OR both instance-id and ami-id
                 has_aws_evidence = (credential_matches >= 2) or (metadata_matches == 2)
-                
+
                 if has_token_evidence or has_aws_evidence:
                     confidence = calculate_evidence_based_confidence(
                         evidence_strength='critical',
@@ -60776,12 +61052,13 @@ class InjectionEngine(SharedEngineMixin):
                         evidence_parts.append("IMDSv2 metadata indicators in response")
                     if has_aws_evidence:
                         evidence_parts.append("AWS metadata patterns detected")
-                    
+
                     await self._add_vulnerability({
                         "type":"SSRF (IMDSv2)","url":target_url,"parameter":param.get('param', '*'),
                         "evidence":f"Target can access AWS metadata: {', '.join(evidence_parts)}",
                         "severity":"Critical","confidence":confidence,"cwe":CWE_MAP["SSRF"]
                     })
+
         except Exception as e:
             logging.error(f"IMDSv2 SSRF test error: {e}")
     async def _test_ssrf_internal_port_scan(self, url):
@@ -62968,11 +63245,12 @@ class InjectionEngine(SharedEngineMixin):
                                             specificity='high',
                                             false_positive_resistance='high'
                                         )
-                                        await self._add_vulnerability({
+                                        vuln = {
                                             "type":"Second-order SQLi","url":url,"parameter":"*",
                                             "evidence":f"Marker found with background retry: {sqli_payload}",
                                             "severity":"Critical","confidence":confidence,"cwe":CWE_MAP["SQLi"]
-                                        })
+                                        }
+                                        await self._add_vulnerability(vuln)
                                         if self.vulnerability_callback:
                                             if asyncio.iscoroutinefunction(self.vulnerability_callback):
                                                 await self.vulnerability_callback(vuln)
@@ -63002,6 +63280,7 @@ class InjectionEngine(SharedEngineMixin):
                                         "evidence":f"Marker found via background retry: {sqli_payload}",
                                         "severity":"High","confidence":confidence,"cwe":CWE_MAP["SQLi"]
                                     }
+                                    await self._add_vulnerability(vuln)
                                     self.log(f"Second-order SQLi confirmed at {url} via background retry (no context)")
                                     self.second_order_queue.update_retry_count(injection_point['id'], success=True)
                                     continue
@@ -63126,6 +63405,7 @@ class InjectionEngine(SharedEngineMixin):
                                     "evidence":f"Marker found with context replay: {sqli_payload}",
                                     "severity":"Critical","confidence":confidence,"cwe":CWE_MAP["SQLi"]
                                 }
+                                await self._add_vulnerability(vuln)
                                 self.log(f"Second-order SQLi confirmed at {url} with full context replay")
                                 verified_with_context = True
                                 break
@@ -63151,6 +63431,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "evidence":f"Marker found without context: {sqli_payload}",
                                 "severity":"High","confidence":confidence,"cwe":CWE_MAP["SQLi"]
                             }
+                            await self._add_vulnerability(vuln)
                             self.log(f"Second-order SQLi confirmed at {url} (without context replay)")
             except Exception as e:
                 if isinstance(e, asyncio.CancelledError):
@@ -64577,6 +64858,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "confidence":85,
                                 "cwe":CWE_MAP["RaceCondition"]
                             }
+                            await self._add_vulnerability(vuln)
                             logging.error(f"Response divergence at {delay*1000}ms delay - {len(unique_responses)} unique responses")
                     
                     except Exception as e:
@@ -65041,6 +65323,7 @@ class InjectionEngine(SharedEngineMixin):
                                         "db_errors": db_errors
                                     }
                             }
+                                await self._add_vulnerability(vuln)
                                 logging.error(f"[CART LOCK RACE CONDITION] Critical: Price manipulation during lock window successful. DB errors: {db_errors}")
                             break
             
@@ -65073,6 +65356,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "lock_window_targeted": avg_lock_duration * 1000
                             }
                         }
+                        await self._add_vulnerability(vuln)
                         logging.error(f"[CART LOCK RACE CONDITION] Response divergence during lock window. DB errors: {db_errors}")
 
                 except Exception as e:
@@ -66803,6 +67087,7 @@ class InjectionEngine(SharedEngineMixin):
                                     "reuse_successful": True
                                 }
                             }
+                            await self._add_vulnerability(vuln)
                         else:
                             logging.info(f"[OAUTH REFRESH] Refresh token rotation appears functional - old token rejected")
                     else:
@@ -66819,6 +67104,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "new_refresh_token_missing": True
                             }
                         }
+                        await self._add_vulnerability(vuln)
                         
                 except json.JSONDecodeError:
                     logging.error(f"[OAUTH REFRESH] Could not parse refresh response as JSON")
@@ -66844,6 +67130,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "expiration_missing": True
                             }
                         }
+                        await self._add_vulnerability(vuln)
                         
                 except json.JSONDecodeError:
                     pass
@@ -67256,6 +67543,7 @@ class InjectionEngine(SharedEngineMixin):
                             "confidence": 90,
                             "cwe": CWE_MAP["PriceTampering"]
                         }
+                        await self._add_vulnerability(vuln)
                         break
             
         except Exception as e:
@@ -67367,6 +67655,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "confidence": 95,
                                 "cwe": CWE_MAP["PaymentBypass"]
                             }
+                            await self._add_vulnerability(vuln)
                             return
             
         except Exception as e:
@@ -67466,6 +67755,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "evidence":f"Smuggling payload {payload_name} resulted in admin/internal content",
                                 "severity":"Critical","confidence":90,"cwe":CWE_MAP["RequestSmuggling"]
                             }
+                            await self._add_vulnerability(vuln)
                             break
                     except Exception as e:
                         logging.error(f"Request smuggling test error for {payload_name}: {e}")
@@ -67511,6 +67801,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "evidence":"Server accepted HTTP/2 upgrade headers but did not upgrade",
                                 "severity":"Medium","confidence":70,"cwe":"CWE-319"
                             }
+                            await self._add_vulnerability(vuln)
 
                 except Exception as e:
                     logging.error(f"HTTP/2 downgrade test error: {e}")
@@ -68001,6 +68292,7 @@ class InjectionEngine(SharedEngineMixin):
                                     "evidence":f"Access granted with org_id={org_id} and user_id={user_id}",
                                     "severity":"Critical","confidence":85,"cwe":CWE_MAP["IDOR"]
                                 }
+                                await self._add_vulnerability(vuln)
                                 return
     async def test_role_hierarchy_escalation(self):
         self.log("Testing role hierarchy escalation...")
@@ -68034,6 +68326,7 @@ class InjectionEngine(SharedEngineMixin):
                                     "evidence":f"Role modification allowed elevation to admin with user_id={test_id}",
                                     "severity":"Critical","confidence":85,"cwe":CWE_MAP["IDOR"]
                                 }
+                                await self._add_vulnerability(vuln)
                                 return
                     else:
                         # Test without ID parameters
@@ -68044,6 +68337,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "evidence":"Role modification allowed elevation to admin",
                                 "severity":"Critical","confidence":85,"cwe":CWE_MAP["IDOR"]
                             }
+                            await self._add_vulnerability(vuln)
                             return
     async def test_array_bulk_idor(self):
         self.log("Testing array-based bulk IDOR...")
@@ -68103,6 +68397,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "evidence":f"Extra fields {list(extra_set.keys())} changed response",
                                 "severity":"High","confidence":75,"cwe":CWE_MAP["MassAssignment"]
                             }
+                            await self._add_vulnerability(vuln)
                             break
     async def test_json_csrf(self, url, json_payload):
         """
@@ -68492,9 +68787,11 @@ class InjectionEngine(SharedEngineMixin):
                     result = Detector.put_file_upload(resp, baseline_resp, url, test_payload)
                     if result:
                         vuln = {**result, "url": url, "payload": test_payload}
+                        await self._add_vulnerability(vuln)
                     result = Detector.put_resource_overwrite(resp, baseline_resp, url)
                     if result:
                         vuln = {**result, "url": url, "payload": test_payload}
+                        await self._add_vulnerability(vuln)
                     # Use persistent callback waiting for OOB detection
                     callback_result = await wait_for_oob_callback_async(marker, timeout_seconds=30, check_interval=0.5)
                     if callback_result:
@@ -68505,6 +68802,7 @@ class InjectionEngine(SharedEngineMixin):
                             "url": url,
                             "severity": "High"
                         }
+                        await self._add_vulnerability(vuln)
         except Exception as e:
             logging.error(f"PUT method test error for {url}: {e}")
     async def _test_patch_method(self, url):
@@ -68565,6 +68863,7 @@ class InjectionEngine(SharedEngineMixin):
                             result = Detector.patch_mass_assignment(resp, baseline_resp, json.dumps(mutated_json), field_persisted)
                             if result:
                                 vuln = {**result, "url": url, "payload": json.dumps(mutated_json)}
+                                await self._add_vulnerability(vuln)
                     
                     # Also test original payload
                     resp = await self._async_fetch(url, method='PATCH', json_data=json_data)
@@ -68595,6 +68894,7 @@ class InjectionEngine(SharedEngineMixin):
                         result = Detector.patch_mass_assignment(resp, baseline_resp, payload, field_persisted)
                         if result:
                             vuln = {**result, "url": url, "payload": payload}
+                            await self._add_vulnerability(vuln)
                 except json.JSONDecodeError:
                     json_data = None
                     resp = await self._async_fetch(url, method='PATCH', data=payload, request_type='active')
@@ -68623,6 +68923,7 @@ class InjectionEngine(SharedEngineMixin):
                         result = Detector.patch_mass_assignment(resp, baseline_resp, payload, field_persisted)
                         if result:
                             vuln = {**result, "url": url, "payload": payload}
+                            await self._add_vulnerability(vuln)
             
             validation_payloads = [
                 '{"email": "invalid-email-no-at-sign"}',
@@ -68648,6 +68949,7 @@ class InjectionEngine(SharedEngineMixin):
                             result = Detector.patch_validation_bypass(resp, baseline_resp, json.dumps(mutated_json))
                             if result:
                                 vuln = {**result, "url": url, "payload": json.dumps(mutated_json)}
+                                await self._add_vulnerability(vuln)
                     
                     # Also test original payload
                     resp = await self._async_fetch(url, method='PATCH', json_data=json_data)
@@ -68662,6 +68964,7 @@ class InjectionEngine(SharedEngineMixin):
                         result = Detector.patch_validation_bypass(resp, baseline_resp, payload)
                         if result:
                             vuln = {**result, "url": url, "payload": payload}
+                            await self._add_vulnerability(vuln)
         except Exception as e:
             logging.error(f"PATCH method test error for {url}: {e}")
     async def _test_post_method(self, url):
@@ -68715,6 +69018,7 @@ class InjectionEngine(SharedEngineMixin):
                     result = await Detector.post_stored_xss(resp, baseline_resp, test_payload, oob_results, marker)
                     if result:
                         vuln = {**result, "url": url, "payload": test_payload}
+                        await self._add_vulnerability(vuln)
             # B17 FIX: Establish baseline with invalid credentials first
             invalid_credential_payloads = [
                 {'username': 'invalid_user_' + str(uuid.uuid4())[:8], 'password': 'invalid_pass_' + str(uuid.uuid4())[:8]},
@@ -68747,6 +69051,7 @@ class InjectionEngine(SharedEngineMixin):
                                                         session_id=getattr(self, 'current_session_id', None))
                     if result:
                         vuln = {**result, "url": url, "payload": str(payload)}
+                        await self._add_vulnerability(vuln)
             # Issue R17 fix: Detect OS and use appropriate command injection payloads
             headers = response_headers(baseline_resp) if baseline_resp else {}
             target_os = detect_target_os(headers)
@@ -68765,6 +69070,7 @@ class InjectionEngine(SharedEngineMixin):
                     result = Detector.post_command_injection(resp, baseline_resp, payload)
                     if result:
                         vuln = {**result, "url": url, "payload": payload}
+                        await self._add_vulnerability(vuln)
         except Exception as e:
             logging.error(f"POST method test error for {url}: {e}")
     async def _test_get_method(self, url):
@@ -68903,6 +69209,7 @@ class InjectionEngine(SharedEngineMixin):
                                     "severity":"High",
                                     "url": test_url
                                 }
+                                await self._add_vulnerability(vuln)
                                 break  # Only report once per URL
             parsed = urlparse(url)
             if parsed.query:
@@ -68917,6 +69224,7 @@ class InjectionEngine(SharedEngineMixin):
                     result = Detector.get_parameter_pollution(resp, baseline_resp, polluted_url)
                     if result:
                         vuln = {**result, "url": polluted_url}
+                        await self._add_vulnerability(vuln)
             if baseline_resp:
                 result = Detector.get_cache_poisoning(baseline_resp, None, url)
                 if result:
@@ -68995,6 +69303,7 @@ class InjectionEngine(SharedEngineMixin):
                     result = Detector.delete_idor(resp, baseline_resp, test_url, test_id)
                     if result:
                         vuln = {**result, "url": test_url}
+                        await self._add_vulnerability(vuln)
             if resp:
                 result = Detector.delete_cascading(resp, baseline_resp, url)
                 if result:
@@ -69077,6 +69386,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "severity": "Medium",
                                 "confidence": 70
                             }
+                            await self._add_vulnerability(vuln)
             except Exception as e:
                 logging.error(f"OPTIONS query parameter test error: {e}")
                 
@@ -69104,6 +69414,7 @@ class InjectionEngine(SharedEngineMixin):
                             "severity": "Low",
                             "confidence": 80
                         }
+                        await self._add_vulnerability(vuln)
                 
                 # Check if HEAD reveals different headers than GET
                 if baseline_resp:
@@ -69120,6 +69431,7 @@ class InjectionEngine(SharedEngineMixin):
                             "severity": "Low",
                             "confidence": 60
                         }
+                        await self._add_vulnerability(vuln)
         except Exception as e:
             logging.error(f"HEAD method test error for {url}: {e}")
     
@@ -71787,6 +72099,7 @@ class InjectionEngine(SharedEngineMixin):
                                 "endpoint": endpoint
                             }
                         }
+                        await self._add_vulnerability(vuln)
                         logging.error(f"[GRPC AUTH] VULNERABLE: gRPC accepts unauthenticated connections at {endpoint}")
                         
                     except grpc.RpcError as e:
@@ -71917,6 +72230,7 @@ class InjectionEngine(SharedEngineMixin):
                                     "endpoint": endpoint
                                 }
                             }
+                            await self._add_vulnerability(vuln)
                             logging.error(f"[GRPC AUTH] Weak token accepted: {header}={token[:20]}")
                             
                         except grpc.RpcError as e:
@@ -72078,6 +72392,7 @@ class InjectionEngine(SharedEngineMixin):
                                     "endpoint": endpoint
                                 }
                             }
+                            await self._add_vulnerability(vuln)
                             logging.error(f"[GRPC AUTH] Weak session accepted: {header}={session_value[:30]}")
                             
                         except grpc.RpcError as e:
@@ -72474,9 +72789,6 @@ class PortServiceAnalyzer:
             except Exception as e:
                 redis_findings['errors'].append(f"INFO command failed: {str(e)}")
                 logging.error(f"Redis INFO command failed on {host}:{port}: {e}")
-        except Exception as e:
-            redis_findings['errors'].append(f"Redis connection failed: {str(e)}")
-            logging.error(f"Redis connection failed on {host}:{port}: {e}")
 
             # Test 2: Send CONFIG GET requirepass to check for empty password
             try:
@@ -72517,8 +72829,9 @@ class PortServiceAnalyzer:
             await client.close()
 
         except Exception as e:
-            redis_findings['errors'].append(f"General error: {str(e)}")
-            logging.error(f"Redis analysis error for {host}:{port}: {e}")
+            redis_findings['errors'].append(f"Redis connection failed: {str(e)}")
+            logging.error(f"Redis connection failed on {host}:{port}: {e}")
+            return redis_findings
 
         # Flag Critical severity if unauthenticated access found
         if redis_findings['unauthenticated_access']:
@@ -72638,59 +72951,62 @@ class PortServiceAnalyzer:
             except Exception as e:
                 mysql_findings['errors'].append(f"Handshake packet parsing failed: {str(e)}")
                 logging.error(f"MySQL handshake parsing failed for {host}:{port}: {e}")
+
         except Exception as e:
             if isinstance(e, asyncio.CancelledError):
                 raise
+            mysql_findings['errors'].append(f"Handshake error: {str(e)}")
+            logging.error(f"MySQL handshake error for {host}:{port}: {e}")
 
-            # Step 2: Attempt connection with empty password
+        # Step 2: Attempt connection with empty password
+        try:
+            connection = await asyncio.wait_for(
+                aiomysql.connect(
+                    host=host,
+                    port=port,
+                    user='root',
+                    password='',
+                    connect_timeout=timeout,
+                    autocommit=True
+                ),
+                timeout=timeout
+            )
+
+            mysql_findings['empty_password_success'] = True
+
+            # FP-04 FIX: Verify this is not a honeypot by executing a harmless query
             try:
-                connection = await asyncio.wait_for(
-                    aiomysql.connect(
-                        host=host,
-                        port=port,
-                        user='root',
-                        password='',
-                        connect_timeout=timeout,
-                        autocommit=True
-                    ),
-                    timeout=timeout
-                )
+                async with connection.cursor() as cursor:
+                    await cursor.execute("SELECT 1;")
+                    result = await cursor.fetchone()
 
-                mysql_findings['empty_password_success'] = True
+                    if result and result[0] == 1:
+                        # This appears to be a real MySQL server
+                        mysql_findings['empty_password_verified'] = True
+                        mysql_findings['verification_query'] = "SELECT 1"
+                        mysql_findings['verification_result'] = result[0]
+                        logging.critical(f"MYSQL EMPTY PASSWORD VERIFIED on {host}:{port} - authenticated with empty password")
+                    else:
+                        # Unexpected result - might be a honeypot
+                        mysql_findings['empty_password_verified'] = False
+                        mysql_findings['verification_query'] = "SELECT 1"
+                        mysql_findings['verification_result'] = result
+                        mysql_findings['honeypot_warning'] = 'Unexpected query result - possible honeypot'
+                        logging.error(f"MYSQL EMPTY PASSWORD FAILED VERIFICATION on {host}:{port} - possible honeypot")
 
-                # FP-04 FIX: Verify this is not a honeypot by executing a harmless query
-                try:
-                    async with connection.cursor() as cursor:
-                        await cursor.execute("SELECT 1;")
-                        result = await cursor.fetchone()
-
-                        if result and result[0] == 1:
-                            # This appears to be a real MySQL server
-                            mysql_findings['empty_password_verified'] = True
-                            mysql_findings['verification_query'] = "SELECT 1"
-                            mysql_findings['verification_result'] = result[0]
-                            logging.critical(f"MYSQL EMPTY PASSWORD VERIFIED on {host}:{port} - authenticated with empty password")
-                        else:
-                            # Unexpected result - might be a honeypot
-                            mysql_findings['empty_password_verified'] = False
-                            mysql_findings['verification_query'] = "SELECT 1"
-                            mysql_findings['verification_result'] = result
-                            mysql_findings['honeypot_warning'] = 'Unexpected query result - possible honeypot'
-                            logging.error(f"MYSQL EMPTY PASSWORD FAILED VERIFICATION on {host}:{port} - possible honeypot")
-
-                except Exception as e:
-                    mysql_findings['errors'].append(f"Verification query failed: {str(e)}")
-                    logging.error(f"MySQL verification query failed for {host}:{port}: {e}")
-
-                await connection.close()
-
-            except (aiomysql.OperationalError, aiomysql.MySQLError) as e:
-                mysql_findings['empty_password_success'] = False
-                mysql_findings['errors'].append(f"Empty password attempt failed: {str(e)}")
-                logging.error(f"MySQL empty password attempt failed for {host}:{port}: {e}")
             except Exception as e:
-                mysql_findings['errors'].append(f"Empty password attempt error: {str(e)}")
-                logging.error(f"MySQL empty password attempt error for {host}:{port}: {e}")
+                mysql_findings['errors'].append(f"Verification query failed: {str(e)}")
+                logging.error(f"MySQL verification query failed for {host}:{port}: {e}")
+
+            await connection.close()
+
+        except (aiomysql.OperationalError, aiomysql.MySQLError) as e:
+            mysql_findings['empty_password_success'] = False
+            mysql_findings['errors'].append(f"Empty password attempt failed: {str(e)}")
+            logging.error(f"MySQL empty password attempt failed for {host}:{port}: {e}")
+        except Exception as e:
+            mysql_findings['errors'].append(f"Empty password attempt error: {str(e)}")
+            logging.error(f"MySQL empty password attempt error for {host}:{port}: {e}")
 
         except Exception as e:
             mysql_findings['errors'].append(f"General error: {str(e)}")
@@ -72929,9 +73245,6 @@ class PortServiceAnalyzer:
                 socketTimeoutMS=3000,
                 connectTimeoutMS=3000
             )
-        except Exception as e:
-            if isinstance(e, asyncio.CancelledError):
-                raise
 
             # Test 1: Send ismaster command to check unauthenticated access
             try:
@@ -72966,14 +73279,16 @@ class PortServiceAnalyzer:
             client.close()
 
         except Exception as e:
-            mongodb_findings['errors'].append(f"General error: {str(e)}")
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            mongodb_findings['errors'].append(f"Connection or analysis failed: {str(e)}")
             logging.error(f"MongoDB analysis error for {host}:{port}: {e}")
         finally:
             if client:
                 try:
                     client.close()
                 except Exception as e:
-                    logging.debug(f"Error: {e}")
+                    logging.debug(f"Error closing MongoDB client: {e}")
 
         # Flag Critical severity if unauthenticated access found
         if mongodb_findings['unauthenticated_access']:
@@ -73029,9 +73344,6 @@ class PortServiceAnalyzer:
                 asyncio.open_connection(host, port),
                 timeout=timeout
             )
-        except Exception as e:
-            if isinstance(e, asyncio.CancelledError):
-                raise
 
             # Send X.224 Connection Request with RDP Negotiation
             # TPKT header + X.224 Connection Request + RDP Negotiation Request
@@ -73051,6 +73363,9 @@ class PortServiceAnalyzer:
             if not response or len(response) < 8:
                 rdp_findings['errors'].append('Invalid RDP response - too short')
                 logging.error(f"Invalid RDP response from {host}:{port}")
+                if writer:
+                    writer.close()
+                    await writer.wait_closed()
                 return rdp_findings
 
             rdp_findings['response_data'] = response.hex()
@@ -73090,6 +73405,8 @@ class PortServiceAnalyzer:
             rdp_findings['errors'].append(f'Connection failed: {str(e)}')
             logging.error(f"RDP connection failed to {host}:{port}: {str(e)}")
         except Exception as e:
+            if isinstance(e, asyncio.CancelledError):
+                raise
             rdp_findings['errors'].append(f'General error: {str(e)}')
             logging.error(f"Error in _handle_rdp for {host}:{port}: {str(e)}", exc_info=True)
         finally:
@@ -73098,7 +73415,7 @@ class PortServiceAnalyzer:
                     writer.close()
                     await writer.wait_closed()
                 except Exception as e:
-                    logging.debug(f"Error: {e}")
+                    logging.debug(f"Error closing RDP connection: {e}")
 
         # Fallback: If detailed analysis failed but port was reachable, report as open
         if not rdp_findings['errors'] and not rdp_findings['protocol_version']:
@@ -75488,7 +75805,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
     
     def _validate_signal_configuration(self):
         """Validate that the signals object has the required attributes for GUI communication."""
-        required_signals = ['log', 'finding', 'progress']
+        required_signals = ['log', 'finding', 'rejected_finding', 'finished', 'progress']
         missing_signals = []
         
         for signal_name in required_signals:
@@ -75496,9 +75813,9 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 missing_signals.append(signal_name)
         
         if missing_signals:
-            # Only log at debug level - missing signals is acceptable in headless mode
-            logging.debug(f"Signals object missing optional signals: {', '.join(missing_signals)}. Running in headless mode.")
-            # Don't print warnings - this is expected when running without GUI
+            # Fail fast with clear error message if signals are misconfigured
+            raise RuntimeError(f"Signals object missing required attributes: {', '.join(missing_signals)}. "
+                             "GUI communication will not work properly.")
         else:
             logging.debug("Signal configuration validated successfully")
         self.confirmed_injection_channels = []
@@ -76546,35 +76863,33 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 self.selenium_driver.__exit__(type(enter_error), enter_error, enter_error.__traceback__)
                 raise
         except Exception as e:
-            logging.error(f"Error: {e}")
-
-            if not self.selenium_driver.driver:
-                self.log("JS rendering unavailable.")
-                self.selenium_driver.__exit__(None, None, None)
-                self.selenium_driver = None
-            else:
-                self.selenium_ready = True
-                
-                # Enable enhanced SPA route discovery if configured
-                if self.spa_route_discovery_enabled and self.selenium_driver.passive_route_monitoring:
-                    self.log("Enhanced SPA route discovery enabled via CDP")
-                    try:
-                        # Get initial discovered routes
-                        initial_routes = self.selenium_driver.get_discovered_routes()
-                        self.log(f"Initial framework detection: {initial_routes.get('framework_info', {})}")
-                    except Exception as e:
-                        logging.error(f"Failed to get initial SPA routes: {e}")
-            
-            # Handle authentication steps if configured
-            if self.config.get('auth_steps'):
-                self.session_manager.perform_authentication(self.config.get('auth_steps'))
-            if self.config.get('cookies'):
-                self.session_manager.load_cookies(self.config['cookies'])
-                
-        except Exception as e:
             logging.error(f"Selenium driver initialization error: {e}")
             self.selenium_driver = None
             self.selenium_ready = False
+            return
+
+        if not self.selenium_driver.driver:
+            self.log("JS rendering unavailable.")
+            self.selenium_driver.__exit__(None, None, None)
+            self.selenium_driver = None
+        else:
+            self.selenium_ready = True
+
+            # Enable enhanced SPA route discovery if configured
+            if self.spa_route_discovery_enabled and self.selenium_driver.passive_route_monitoring:
+                self.log("Enhanced SPA route discovery enabled via CDP")
+                try:
+                    # Get initial discovered routes
+                    initial_routes = self.selenium_driver.get_discovered_routes()
+                    self.log(f"Initial framework detection: {initial_routes.get('framework_info', {})}")
+                except Exception as e:
+                    logging.error(f"Failed to get initial SPA routes: {e}")
+
+        # Handle authentication steps if configured
+        if self.config.get('auth_steps'):
+            self.session_manager.perform_authentication(self.config.get('auth_steps'))
+        if self.config.get('cookies'):
+            self.session_manager.load_cookies(self.config['cookies'])
     
     async def _run_targeted_second_scan(self, filtered_findings, retries=10, delay=2.0):
         """
@@ -78680,6 +78995,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                     "evidence": "POST form without CSRF token", "severity": "Medium", "confidence": 65,
                                     "cwe": CWE_MAP["CSRF"]
                                 }
+                                await self._add_vulnerability(vuln)
 
                         # Add URL to testing queue to ensure it gets tested for vulnerabilities
                         if self.testing_queue and url not in testing_in_flight:
@@ -79723,6 +80039,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                 "request_headers": {},
                                 "response_headers": {}
                             }
+                            await self._add_vulnerability(vuln)
                             break
                 except asyncio.QueueEmpty:
                     break
@@ -79865,6 +80182,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                 "severity": "Medium",
                                 "confidence": 70
                             }
+                            await self._add_vulnerability(vuln)
                     except asyncio.QueueEmpty:
                         pass
                     break
@@ -80019,6 +80337,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             "severity": "Medium",
                             "confidence": 70
                         }
+                        await self._add_vulnerability(vuln)
                 except asyncio.QueueEmpty:
                     break
                     
@@ -80144,6 +80463,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                     "severity": "Medium",
                                     "confidence": 65
                                 }
+                                await self._add_vulnerability(vuln)
                             await new_websocket.close()
                     except Exception as reconnect_error:
                         vuln = {
@@ -80412,6 +80732,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                 "confidence": 65,
                                 "cwe": CWE_MAP["gRPC"]
                             }
+                            await self._add_vulnerability(vuln)
                             
                         except grpc.RpcError as rpc_error:
                             # Analyze error codes for vulnerability indicators
@@ -80852,6 +81173,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                         "cwe": CWE_MAP["gRPC"],
                                         "boundary_test": boundary_test
                                     }
+                                    await self._add_vulnerability(vuln)
                                     
                     except grpc.RpcError as rpc_error:
                         if rpc_error.code() in [grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.OUT_OF_RANGE, 
@@ -81210,6 +81532,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             "evidence":f"Discovered {service_analysis['total_services']} services with {service_analysis['total_methods']} methods",
                             "service_details": service_analysis
                         }
+                        await self._add_vulnerability(vuln)
                         
                         # Report sensitive operations
                         if service_analysis['sensitive_operations']:
@@ -82094,6 +82417,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             "evidence":f"Found {len(schema_analysis['sensitive_fields'])} sensitive fields in schema",
                             "sensitive_fields": schema_analysis['sensitive_fields']
                         }
+                        await self._add_vulnerability(vuln)
                     
                     # Run advanced GraphQL testing if enabled
                     if self.graphql_advanced_testing:
@@ -82221,6 +82545,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                     "evidence":f"Payload reflected (inline): {payload}",
                                     "severity":"High","confidence":80,"cwe":CWE_MAP["GraphQL"]
                                 }
+                                await self._add_vulnerability(vuln)
 
                         # Test with variables object (new method) if enabled
                         if graphql_variables_support:
@@ -82243,6 +82568,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                         "evidence":f"Payload reflected (variables): {payload}",
                                         "severity":"High","confidence":85,"cwe":CWE_MAP["GraphQL"]
                                     }
+                                    await self._add_vulnerability(vuln)
                     if is_input_type(field.type):
                         await traverse_input(arg, field.type)
         
@@ -82433,6 +82759,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                         "confidence": 75,
                                         "cwe": CWE_MAP["GraphQL"]
                                     }
+                                    await self._add_vulnerability(vuln)
                         
                         # Test with variables if enabled
                         if graphql_variables_support:
@@ -82495,6 +82822,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                         "confidence": 75,
                                         "cwe": CWE_MAP["GraphQL"]
                                     }
+                                    await self._add_vulnerability(vuln)
                 
             except Exception as e:
                 logging.error(f"Error testing GraphQL mutation {field}: {e}")
@@ -83422,33 +83750,35 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             # Discover available query names and their arguments from schema
             queries_with_args = await self._discover_query_with_args(endpoint)
         except Exception as e:
-            logging.error(f"Error: {e}")
+            logging.error(f"Error discovering queries for depth bomb: {e}")
+            queries_with_args = []
 
-            if not queries_with_args:
-                logging.warning("No query names discovered for depth bomb test, using fallback")
-                queries_with_args = [
-                    {'name': 'user', 'args': ['id']}
-                ]
+        if not queries_with_args:
+            logging.warning("No query names discovered for depth bomb test, using fallback")
+            queries_with_args = [
+                {'name': 'user', 'args': ['id']}
+            ]
 
-            # Use the first discovered query for depth bomb testing
-            query_info = queries_with_args[0]
-            query_name = query_info['name']
-            arg_name = query_info['args'][0] if query_info['args'] else 'id'
+        # Use the first discovered query for depth bomb testing
+        query_info = queries_with_args[0]
+        query_name = query_info['name']
+        arg_name = query_info['args'][0] if query_info['args'] else 'id'
 
-            # Use initialized complexity calculator if available
-            if self.graphql_complexity_calculator:
-                complexity_calculator = self.graphql_complexity_calculator
-            else:
-                complexity_calculator = GraphQLQueryComplexityCalculator(
-                    config=self.config,
-                    vulnerability_callback=self.vulnerability_callback
-                )
+        # Use initialized complexity calculator if available
+        if self.graphql_complexity_calculator:
+            complexity_calculator = self.graphql_complexity_calculator
+        else:
+            complexity_calculator = GraphQLQueryComplexityCalculator(
+                config=self.config,
+                vulnerability_callback=self.vulnerability_callback
+            )
 
-            # GraphQL Complexity Pre-Flight: Measure baseline response time
-            baseline = await self._measure_graphql_baseline_response_time(endpoint)
-            baseline_median = baseline.get('baseline_median', 0)
-            baseline_std_dev = baseline.get('std_dev', 0)
+        # GraphQL Complexity Pre-Flight: Measure baseline response time
+        baseline = await self._measure_graphql_baseline_response_time(endpoint)
+        baseline_median = baseline.get('baseline_median', 0)
+        baseline_std_dev = baseline.get('std_dev', 0)
 
+        try:
             # Generate depth bomb with increasing complexity
             for depth in [10, 20, 50, 100]:
                 depth_limit = min(depth, self.graphql_depth_limit)
@@ -83458,13 +83788,13 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                     current += f" nested{i}: {query_name}({arg_name}: \"{i}\") {{ __typename "
                 current += " }" * (depth_limit + 1)
                 nested_query += current + " }"
-                
+
                 # Calculate complexity before sending
                 complexity_result = complexity_calculator.calculate_query_complexity(nested_query)
-                
+
                 # Log complexity regardless of risk level - send all payloads to test DoS
                 logging.info(f"Testing depth bomb (depth={depth}, complexity={complexity_result['total_complexity']}, risk={complexity_result['risk_level']}")
-                
+
                 # Send even high-risk payloads - the point is to test if server crashes/times out
                 start_time = time.time()
                 try:
@@ -83472,7 +83802,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 except (asyncio.TimeoutError, Exception) as e:
                     # Timeout or error is expected for DoS attacks - this is a finding
                     elapsed = time.time() - start_time
-                    logging.error(f"Depth bomb (depth={depth} caused error after {elapsed:.2f}s - potential DoS: {e}")
+                    logging.error(f"Depth bomb (depth={depth}) caused error after {elapsed:.2f}s - potential DoS: {e}")
                     await self._add_vulnerability({
                         "type":"GraphQL Complexity-Based Depth Bomb (Error)","url":endpoint,"parameter":"query",
                         "evidence":f"Depth {depth} query (complexity: {complexity_result['total_complexity']}) caused error after {elapsed:.2f}s: {str(e)[:100]}",
@@ -83501,12 +83831,13 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             "evidence":f"Depth {depth} query (complexity: {complexity_result['total_complexity']}) took {elapsed:.2f}s (ratio: {time_ratio:.2f}x, Z-score: {z_score:.2f})",
                             "severity":"High","confidence":85,"cwe":CWE_MAP["GraphQL"]
                         }
-                    
+                        await self._add_vulnerability(vuln)
+
                     # Log complexity metrics
                     logging.info(f"Depth bomb metrics - Depth: {depth}, Complexity: {complexity_result['total_complexity']}, "
                                 f"Max Depth: {complexity_result['max_depth']}, Fields: {complexity_result['field_count']}, "
                                 f"Risk Level: {complexity_result['risk_level']}")
-        
+
         except Exception as e:
             logging.error(f"Complexity-based depth bomb test error: {e}")
     
@@ -83516,35 +83847,37 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             # Discover available query names and their arguments from schema
             queries_with_args = await self._discover_query_with_args(endpoint)
         except Exception as e:
-            logging.error(f"Error: {e}")
+            logging.error(f"Error discovering queries for self-referencing fragment test: {e}")
+            queries_with_args = []
 
-            if not queries_with_args:
-                logging.warning("No query names discovered for self-referencing fragment test, using fallback")
-                queries_with_args = [
-                    {'name': 'user', 'args': ['id']}
-                ]
-
-            # Use the first discovered query for self-referencing fragment testing
-            query_info = queries_with_args[0]
-            field_name = query_info['name']
-            arg_name = query_info['args'][0] if query_info['args'] else 'id'
-
-            # Use initialized fragment generator if available
-            if hasattr(self, 'graphql_fragment_generator') and self.graphql_fragment_generator:
-                fragment_generator = self.graphql_fragment_generator
-            else:
-                # Try to get schema if available for validation
-                schema = getattr(self, 'graphql_schema', None)
-                fragment_generator = GraphQLSelfReferencingFragmentGenerator(max_depth=self.graphql_depth_limit, schema=schema)
-
-            # Test different self-referencing techniques
-            test_cases = [
-                ("Self-referencing fragment", fragment_generator.generate_self_referencing_fragment_dos),
-                ("Circular fragment reference", fragment_generator.generate_circular_fragment_dos),
-                ("Exponential fragment growth", fragment_generator.generate_exponential_fragment_dos),
-                ("Combinatorial fragment explosion", fragment_generator.generate_combinatorial_fragment_dos),
+        if not queries_with_args:
+            logging.warning("No query names discovered for self-referencing fragment test, using fallback")
+            queries_with_args = [
+                {'name': 'user', 'args': ['id']}
             ]
 
+        # Use the first discovered query for self-referencing fragment testing
+        query_info = queries_with_args[0]
+        field_name = query_info['name']
+        arg_name = query_info['args'][0] if query_info['args'] else 'id'
+
+        # Use initialized fragment generator if available
+        if hasattr(self, 'graphql_fragment_generator') and self.graphql_fragment_generator:
+            fragment_generator = self.graphql_fragment_generator
+        else:
+            # Try to get schema if available for validation
+            schema = getattr(self, 'graphql_schema', None)
+            fragment_generator = GraphQLSelfReferencingFragmentGenerator(max_depth=self.graphql_depth_limit, schema=schema)
+
+        # Test different self-referencing techniques
+        test_cases = [
+            ("Self-referencing fragment", fragment_generator.generate_self_referencing_fragment_dos),
+            ("Circular fragment reference", fragment_generator.generate_circular_fragment_dos),
+            ("Exponential fragment growth", fragment_generator.generate_exponential_fragment_dos),
+            ("Combinatorial fragment explosion", fragment_generator.generate_combinatorial_fragment_dos),
+        ]
+
+        try:
             for test_name, generator_func in test_cases:
                 try:
                     # Generate the DoS query
@@ -83554,22 +83887,20 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         query = generator_func(field_name=field_name, combinations=5, arg_name=arg_name)
                     else:
                         query = generator_func(field_name=field_name, arg_name=arg_name)
-                    
+
                     # Assess the risk before sending
                     risk_assessment = fragment_generator.assess_fragment_dos_risk(query)
-                    
+
                     # Log risk assessment but send even critical payloads - the point is to test DoS
-                    logging.info(f"Testing {test_name} (risk={risk_assessment['risk_level']}, fragments={risk_assessment['fragment_count']}")
-                    
+                    logging.info(f"Testing {test_name} (risk={risk_assessment['risk_level']}, fragments={risk_assessment['fragment_count']})")
+
                     # GraphQL Complexity Pre-Flight: Measure baseline if not already done
                     if not hasattr(self, '_graphql_baseline'):
                         self._graphql_baseline = await self._get_graphql_baseline(endpoint)
-                except Exception as e:
-                    logging.error(f"Error: {e}")
 
                     baseline_median = self._graphql_baseline.get('baseline_median', 0)
                     baseline_std_dev = self._graphql_baseline.get('std_dev', 0)
-                    
+
                     # Send the query and measure response time
                     start_time = time.time()
                     try:
@@ -83578,11 +83909,11 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         # Timeout or error is expected for DoS attacks - this is a finding
                         elapsed = time.time() - start_time
                         logging.error(f"Self-referencing fragment ({test_name}) caused error after {elapsed:.2f}s - potential DoS: {e}")
-                        vuln = {
+                        await self._add_vulnerability({
                             "type":"GraphQL Self-Referencing Fragment DoS (Error)","url":endpoint,"parameter":"query",
                             "evidence":f"{test_name} (fragments: {risk_assessment['fragment_count']}) caused error after {elapsed:.2f}s: {str(e)[:100]}",
                             "severity":"High","confidence":90,"cwe":CWE_MAP["GraphQL"]
-                        }
+                        })
                         continue
                     elapsed = time.time() - start_time
 
@@ -83601,14 +83932,14 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         should_flag = ratio_condition and z_score_condition
 
                         if should_flag:
-                            vuln = {
+                            await self._add_vulnerability({
                                 "type":"GraphQL Self-Referencing Fragment DoS","url":endpoint,"parameter":"query",
                                 "evidence":f"{test_name} (fragments: {risk_assessment['fragment_count']}, "
                                             f"circular: {risk_assessment['circular_references']}, "
                                             f"self-refs: {risk_assessment['self_references']}) took {elapsed:.2f}s (ratio: {time_ratio:.2f}x, Z-score: {z_score:.2f})",
-                            "severity":"High","confidence":85,"cwe":CWE_MAP["GraphQL"]
-                        }
-                        
+                                "severity":"High","confidence":85,"cwe":CWE_MAP["GraphQL"]
+                            })
+
                         # Log detailed risk assessment
                         logging.info(f"Fragment DoS test: {test_name}")
                         logging.info(f"  Risk Level: {risk_assessment['risk_level']}")
@@ -83618,12 +83949,13 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         logging.info(f"  Nesting Depth: {risk_assessment['nesting_depth']}")
                         if risk_assessment['risk_factors']:
                             logging.info(f"  Risk Factors: {', '.join(risk_assessment['risk_factors'])}")
-                
-               
-                logging.error(f"Self-referencing fragment test error ({test_name}): {e}")
-        
+
+                except Exception as e:
+                    logging.error(f"Self-referencing fragment test error ({test_name}): {e}")
+
         except Exception as e:
             logging.error(f"Self-referencing fragment DoS test error: {e}")
+
     async def _test_graphql_introspection_depth_bomb(self, endpoint):
         # Discover available query names and their arguments from schema
         queries_with_args = await self._discover_query_with_args(endpoint)
@@ -83783,6 +84115,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             "evidence":f"Depth {depth} nested query took {elapsed:.2f}s (variables, ratio: {time_ratio:.2f}x, Z-score: {z_score:.2f})",
                             "severity":"High","confidence":85,"cwe":CWE_MAP["GraphQL"]
                         }
+                        await self._add_vulnerability(vuln)
                         break
     
     async def _test_graphql_circular_fragment_depth_bomb(self, endpoint):
@@ -84082,6 +84415,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                 "evidence":f"GraphQL endpoint confirmed with __typename: {typename}",
                                 "severity":"Low","confidence":95,"cwe":CWE_MAP["GraphQL"]
                             }
+                            await self._add_vulnerability(vuln)
                 except (json.JSONDecodeError, KeyError, Exception) as e:
                     logging.exception(f"GraphQL __typename parsing error: {e}")
         except Exception as e:
@@ -84153,6 +84487,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                 "evidence":"Unauthenticated batch query returned same data as authenticated request",
                                 "severity":"Critical","confidence":85,"cwe":CWE_MAP["GraphQL"]
                             }
+                            await self._add_vulnerability(vuln)
                             break
                 if auth_token and isinstance(batch_queries, list):
                     mixed_batch = [
@@ -84181,47 +84516,47 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             # Discover available query names and their arguments from schema
             queries_with_args = await self._discover_query_with_args(endpoint)
         except Exception as e:
-            logging.error(f"Error: {e}")
+            logging.error(f"Error discovering queries for nested batching test: {e}")
+            queries_with_args = []
 
-            if not queries_with_args:
-                logging.warning("No query names discovered for nested batching test, using fallback")
-                queries_with_args = [
-                    {'name': 'users', 'args': ['first']},
-                    {'name': 'products', 'args': ['first']},
-                    {'name': 'orders', 'args': ['first']}
-                ]
+        if not queries_with_args:
+            logging.warning("No query names discovered for nested batching test, using fallback")
+            queries_with_args = [
+                {'name': 'users', 'args': ['first']},
+                {'name': 'products', 'args': ['first']},
+                {'name': 'orders', 'args': ['first']}
+            ]
 
-            # Use discovered queries for nested batching testing
-            query1 = queries_with_args[0]['name'] if len(queries_with_args) > 0 else 'users'
-            query2 = queries_with_args[1]['name'] if len(queries_with_args) > 1 else query1
-            query3 = queries_with_args[2]['name'] if len(queries_with_args) > 2 else query2
+        # Use discovered queries for nested batching testing
+        query1 = queries_with_args[0]['name'] if len(queries_with_args) > 0 else 'users'
+        query2 = queries_with_args[1]['name'] if len(queries_with_args) > 1 else query1
+        query3 = queries_with_args[2]['name'] if len(queries_with_args) > 2 else query2
 
-            # Use the first argument for pagination, fallback to 'first' if not available
-            pag_arg1 = queries_with_args[0]['args'][0] if queries_with_args[0]['args'] else 'first'
-            pag_arg2 = queries_with_args[1]['args'][0] if len(queries_with_args) > 1 and queries_with_args[1]['args'] else pag_arg1
-            pag_arg3 = queries_with_args[2]['args'][0] if len(queries_with_args) > 2 and queries_with_args[2]['args'] else pag_arg1
-            
-            nested_batch_query = f"""
-            {{
-                query1: {query1}({pag_arg1}: 10) {{
-                    edges {{
-                        node {{
-                            id
-                            name
-                            posts({pag_arg1}: 5) {{
-                                edges {{
-                                    node {{
-                                        id
-                                        title
-                                        comments({pag_arg1}: 3) {{
-                                            edges {{
-                                                node {{
+        # Use the first argument for pagination, fallback to 'first' if not available
+        pag_arg1 = queries_with_args[0]['args'][0] if queries_with_args[0]['args'] else 'first'
+        pag_arg2 = queries_with_args[1]['args'][0] if len(queries_with_args) > 1 and queries_with_args[1]['args'] else pag_arg1
+        pag_arg3 = queries_with_args[2]['args'][0] if len(queries_with_args) > 2 and queries_with_args[2]['args'] else pag_arg1
+
+        nested_batch_query = f"""
+        {{
+            query1: {query1}({pag_arg1}: 10) {{
+                edges {{
+                    node {{
+                        id
+                        name
+                        posts({pag_arg1}: 5) {{
+                            edges {{
+                                node {{
+                                    id
+                                    title
+                                    comments({pag_arg1}: 3) {{
+                                        edges {{
+                                            node {{
+                                                id
+                                                content
+                                                author {{
                                                     id
-                                                    content
-                                                    author {{
-                                                        id
-                                                        name
-                                                    }}
+                                                    name
                                                 }}
                                             }}
                                         }}
@@ -84277,13 +84612,14 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             }}
         }}
         """
-            # GraphQL Complexity Pre-Flight: Measure baseline if not already done
-            if not hasattr(self, '_graphql_baseline'):
-                self._graphql_baseline = await self._get_graphql_baseline(endpoint)
+        # GraphQL Complexity Pre-Flight: Measure baseline if not already done
+        if not hasattr(self, '_graphql_baseline'):
+            self._graphql_baseline = await self._get_graphql_baseline(endpoint)
 
-            baseline_median = self._graphql_baseline.get('baseline_median', 0)
-            baseline_std_dev = self._graphql_baseline.get('std_dev', 0)
+        baseline_median = self._graphql_baseline.get('baseline_median', 0)
+        baseline_std_dev = self._graphql_baseline.get('std_dev', 0)
 
+        try:
             start_time = time.time()
             resp = await self.injection_engine._async_fetch(endpoint, method='POST', json_data={'query': nested_batch_query});
             elapsed = time.time() - start_time
@@ -84308,7 +84644,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                     "evidence":f"Nested batched queries with deep relationships took {elapsed:.2f}s (ratio: {time_ratio:.2f}x, Z-score: {z_score:.2f})",
                     "severity":"High","confidence":80,"cwe":CWE_MAP["GraphQL"]
                 })
-        
+
         except Exception as e:
             logging.error(f"GraphQL nested batching test error: {e}")
     
@@ -84318,49 +84654,51 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             # Discover available query names and their arguments from schema
             queries_with_args = await self._discover_query_with_args(endpoint)
         except Exception as e:
-            logging.error(f"Error: {e}")
+            logging.error(f"Error discovering queries for mixed operations batching test: {e}")
+            queries_with_args = []
 
-            if not queries_with_args:
-                logging.warning("No query names discovered for mixed operations batching test, using fallback")
-                queries_with_args = [
-                    {'name': 'user', 'args': ['id']},
-                    {'name': 'users', 'args': ['id']}
-                ]
+        if not queries_with_args:
+            logging.warning("No query names discovered for mixed operations batching test, using fallback")
+            queries_with_args = [
+                {'name': 'user', 'args': ['id']},
+                {'name': 'users', 'args': ['id']}
+            ]
 
-            # Use the first discovered query for mixed operations batching testing
-            query_info = queries_with_args[0]
-            query_name = query_info['name']
-            arg_name = query_info['args'][0] if query_info['args'] else 'id'
+        # Use the first discovered query for mixed operations batching testing
+        query_info = queries_with_args[0]
+        query_name = query_info['name']
+        arg_name = query_info['args'][0] if query_info['args'] else 'id'
 
-            mixed_batch_query = f"""
-            mutation createUser {{
-                createUser(input: {{name: "test", email: "test@example.com"}}) {{
-                    id
-                    name
-                }}
+        mixed_batch_query = f"""
+        mutation createUser {{
+            createUser(input: {{name: "test", email: "test@example.com"}}) {{
+                id
+                name
             }}
+        }}
 
-            query getUser {{
-                {query_name}({arg_name}: "1") {{
-                    id
-                    name
-                }}
+        query getUser {{
+            {query_name}({arg_name}: "1") {{
+                id
+                name
             }}
+        }}
 
-            mutation updateUser {{
-                updateUser({arg_name}: "1", input: {{name: "updated"}}) {{
-                    id
-                    name
-                }}
+        mutation updateUser {{
+            updateUser({arg_name}: "1", input: {{name: "updated"}}) {{
+                id
+                name
             }}
+        }}
 
-            query listUsers {{
-                {queries_with_args[1]['name'] if len(queries_with_args) > 1 else query_name}(first: 10) {{
-                    id
-                    name
-                }}
+        query listUsers {{
+            {queries_with_args[1]['name'] if len(queries_with_args) > 1 else query_name}(first: 10) {{
+                id
+                name
             }}
-            """
+        }}
+        """
+        try:
             start_time = time.time()
             resp = await self.injection_engine._async_fetch(endpoint, method='POST', json_data={'query': mixed_batch_query});
             elapsed = time.time() - start_time
@@ -84371,7 +84709,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                     "evidence":f"Server accepted mixed operations (queries + mutations) in {elapsed:.2f}s",
                     "severity":"Medium","confidence":75,"cwe":CWE_MAP["GraphQL"]
                 })
-        
+
         except Exception as e:
             logging.error(f"GraphQL mixed operations batching test error: {e}")
     
@@ -84381,26 +84719,28 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             # Discover available query names and their arguments from schema
             queries_with_args = await self._discover_query_with_args(endpoint)
         except Exception as e:
-            logging.error(f"Error: {e}")
+            logging.error(f"Error discovering queries for resource exhaustion test: {e}")
+            queries_with_args = []
 
-            if not queries_with_args:
-                logging.warning("No query names discovered for resource exhaustion test, using fallback")
-                queries_with_args = [
-                    {'name': 'user', 'args': ['id']}
-                ]
+        if not queries_with_args:
+            logging.warning("No query names discovered for resource exhaustion test, using fallback")
+            queries_with_args = [
+                {'name': 'user', 'args': ['id']}
+            ]
 
-            # Use the first discovered query for resource exhaustion testing
-            query_info = queries_with_args[0]
-            query_name = query_info['name']
-            arg_name = query_info['args'][0] if query_info['args'] else 'id'
+        # Use the first discovered query for resource exhaustion testing
+        query_info = queries_with_args[0]
+        query_name = query_info['name']
+        arg_name = query_info['args'][0] if query_info['args'] else 'id'
 
-            # GraphQL Complexity Pre-Flight: Measure baseline if not already done
-            if not hasattr(self, '_graphql_baseline'):
-                self._graphql_baseline = await self._get_graphql_baseline(endpoint)
+        # GraphQL Complexity Pre-Flight: Measure baseline if not already done
+        if not hasattr(self, '_graphql_baseline'):
+            self._graphql_baseline = await self._get_graphql_baseline(endpoint)
 
-            baseline_median = self._graphql_baseline.get('baseline_median', 0)
-            baseline_std_dev = self._graphql_baseline.get('std_dev', 0)
+        baseline_median = self._graphql_baseline.get('baseline_median', 0)
+        baseline_std_dev = self._graphql_baseline.get('std_dev', 0)
 
+        try:
             # Create progressively larger batches to find threshold
             batch_sizes = [50, 100, 200, 500, 1000]
             for batch_size in batch_sizes:
@@ -84428,16 +84768,16 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         should_flag = ratio_condition and z_score_condition
 
                     if should_flag:
-                        vuln = {
+                        await self._add_vulnerability({
                             "type":"GraphQL Batching Resource Exhaustion","url":endpoint,"parameter":"query",
                             "evidence":f"Batch of {batch_size} queries took {elapsed:.2f}s (ratio: {time_ratio:.2f}x, Z-score: {z_score:.2f})",
                             "severity":"High","confidence":85,"cwe":CWE_MAP["GraphQL"]
-                        }
+                        })
                         break
                 else:
                     # Server rejected the batch, which is good
                     break
-        
+
         except Exception as e:
             logging.error(f"GraphQL batching resource exhaustion test error: {e}")
 
@@ -84661,6 +85001,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                     "confidence":idor_detected['confidence'],
                                     "cwe":CWE_MAP["IDOR"]
                                 }
+                                await self._add_vulnerability(vuln)
                                 logging.info(f"GraphQL IDOR confirmed via alias brute-force at {endpoint} for query {query_name} with {id_type} IDs (inline)")
                                 return True  # Confirmed IDOR
                             else:
@@ -84720,6 +85061,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                                         "confidence":idor_detected['confidence'],
                                         "cwe":CWE_MAP["IDOR"]
                                     }
+                                    await self._add_vulnerability(vuln)
                                     logging.info(f"GraphQL IDOR confirmed via alias brute-force at {endpoint} for query {query_name} with {id_type} IDs (variables)")
                                     return True  # Confirmed IDOR
                                 else:
@@ -84871,8 +85213,6 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         return query_names
             except Exception as e:
                 logging.error(f"Full introspection failed: {e}")
-        except Exception as e:
-            logging.error(f"Error: {e}")
 
             # Technique 2: Partial introspection if full failed
             try:
@@ -84976,8 +85316,6 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         return queries_with_args
             except Exception as e:
                 logging.error(f"Full introspection with args failed: {e}")
-        except Exception as e:
-            logging.error(f"Error: {e}")
 
             # Technique 2: Field suggestion with common args fallback
             try:
@@ -85543,29 +85881,31 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
 
     async def run_request_template_fuzzing(self):
         """Run request template fuzzing with genetic algorithms on discovered endpoints"""
-        self.log("Starting request template fuzzing with genetic algorithms...")
-        if not self.request_template_fuzzer:
-            self.log("Request template fuzzer not initialized, skipping")
-            return
-
-        # Get discovered endpoints for template fuzzing
-        discovered_urls = []
-        for page in self.crawler_engine.iter_crawled_pages():
-            if page.get('url'):
-                discovered_urls.append(page['url'])
-
-        # Limit to reasonable number of endpoints
-        max_endpoints = self.config.get('template_fuzzing_max_endpoints', 10)
-        if len(discovered_urls) > max_endpoints:
-            discovered_urls = discovered_urls[:max_endpoints]
-
-        self.log(f"Running request template fuzzing on {len(discovered_urls)} discovered endpoints")
-
         try:
+            self.log("Starting request template fuzzing with genetic algorithms...")
+            if not self.request_template_fuzzer:
+                self.log("Request template fuzzer not initialized, skipping")
+                return
+
+            # Get discovered endpoints for template fuzzing
+            discovered_urls = []
+            for page in self.crawler_engine.iter_crawled_pages():
+                if page.get('url'):
+                    discovered_urls.append(page['url'])
+
+            # Limit to reasonable number of endpoints
+            max_endpoints = self.config.get('template_fuzzing_max_endpoints', 10)
+            if len(discovered_urls) > max_endpoints:
+                discovered_urls = discovered_urls[:max_endpoints]
+
+            self.log(f"Running request template fuzzing on {len(discovered_urls)} discovered endpoints")
+
             # Get the event loop for synchronous compatibility
-            loop = get_loop()
-        except Exception as e:
-            logging.error(f"Error: {e}")
+            try:
+                loop = get_loop()
+            except Exception as e:
+                logging.error(f"Failed to get event loop for template fuzzing: {e}")
+                return
 
             # Check if schema-aware fuzzing should be used
             if (self.request_template_fuzzer and
@@ -85579,8 +85919,6 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                     try:
                         # Determine appropriate HTTP method based on URL patterns
                         method = 'POST' if any(pattern in url.lower() for pattern in ['api', 'login', 'submit', 'action']) else 'GET'
-                    except Exception as e:
-                        logging.error(f"Error: {e}")
 
                         # Run schema-aware fuzzing
                         schema_results = await self.request_template_fuzzer.run_schema_aware_fuzzing(
@@ -85649,8 +85987,6 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
         except Exception as e:
             logging.error(f"Request template fuzzing execution failed: {e}")
             self.log(f"Request template fuzzing encountered an error: {e}")
-            if 'loop' in locals():
-                loop.close()
 
     async def send_jira_alert(self, vuln):
         jira_url = self.config.get('jira_webhook')
@@ -85913,6 +86249,8 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             vuln_key = (vuln['type'], vuln['url'], vuln.get('parameter', ''))
             if vuln_key in self.vulnerability_timestamps:
                 elapsed = time.time() - self.vulnerability_timestamps[vuln_key]
+                # Capture original confidence BEFORE applying decay
+                original_confidence = vuln.get('confidence', 50)
                 # Use configurable decay factor (default 0.8 = 20% max reduction)
                 temporal_decay_factor = self.config.get('temporal_decay_factor', 0.8)
                 decay_factor = max(temporal_decay_factor, 1 - (elapsed / (self.recheck_delay * 2)))
@@ -85920,7 +86258,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 # Ensure minimum confidence floor (default 30%)
                 min_confidence_floor = self.config.get('min_confidence_floor', 30)
                 vuln['confidence'] = max(min_confidence_floor, vuln['confidence'])
-                vuln['original_confidence'] = vuln.get('confidence')
+                vuln['original_confidence'] = original_confidence
                 vuln['decay_applied'] = True
             else:
                 self.vulnerability_timestamps[vuln_key] = time.time()
@@ -88849,7 +89187,7 @@ if _is_main_process:
                 'dynamic_payloads_enabled': self.dynamic_enable_cb.isChecked(),
                 'environment_detection_enabled': self.env_detection_cb.isChecked(),
                 'use_encrypted_payloads': self.encrypted_payloads_cb.isChecked(),
-                'use_staged_payloads': self.use_staged_payloads_cb.isChecked()
+                'use_staged_payloads': self.staged_payloads_cb.isChecked()
             }
         
             # Store configuration for later use
@@ -90053,6 +90391,14 @@ if _is_main_process:
             pagination_layout.addWidget(self.prev_page_btn)
             pagination_layout.addWidget(self.pagination_label)
             pagination_layout.addStretch()
+
+            # FP filter toggle - allow users to see/hide false positives
+            self.show_fp_cb = QCheckBox("Show False Positives")
+            self.show_fp_cb.setChecked(False)
+            self.show_fp_cb.setToolTip("Show findings marked as false positives")
+            self.show_fp_cb.toggled.connect(self._rebuild_findings_pagination)
+            pagination_layout.addWidget(self.show_fp_cb)
+
             pagination_layout.addWidget(self.next_page_btn)
             findings_layout.addLayout(pagination_layout)
 
@@ -90083,6 +90429,11 @@ if _is_main_process:
             # FP_Database will be provided by the scanner when it starts
             self.fp_db = None
             self.total_tasks = 0
+
+            # Signal health monitoring - periodically verify worker signals are connected
+            self._signal_health_timer = QTimer(self)
+            self._signal_health_timer.setInterval(60000)  # Check every 60 seconds
+            self._signal_health_timer.timeout.connect(self.check_signal_health)
             self.current_task = 0
 
             # Findings storage for pagination - store all findings in memory
@@ -90321,6 +90672,9 @@ if _is_main_process:
                 return
         
             self.worker.start()
+            # Start signal health monitoring timer
+            if hasattr(self, '_signal_health_timer'):
+                self._signal_health_timer.start()
             self.start_btn.setEnabled(False)
             self.stop_btn.setEnabled(True)
             self.pause_btn.setEnabled(True)
@@ -90454,12 +90808,28 @@ if _is_main_process:
                 self.progress_label.setText(f"Progress: {current}/{total} tasks ({progress}%)")
         def update_status(self, status):
             self.progress_label.setText(f"Status: {status}")
-        def add_finding(self, vuln):
-            # Issue N3: Check if vulnerability is marked as false positive before adding to all_findings
-            # This prevents re-adding findings that have been marked as FP
-            if self.fp_db and self.fp_db.is_fp_sync(vuln):
-                logging.info(f"[FP DROP] Skipping FP finding in ScanTab: {vuln.get('type')} at {vuln.get('url')} parameter: {vuln.get('parameter', 'N/A')}")
+
+        def check_signal_health(self):
+            """Periodically verify worker signals are still connected during scan."""
+            if not self.worker or not self.worker.isRunning():
                 return
+            try:
+                required_signals = ['log', 'finding', 'finished', 'progress']
+                missing = [s for s in required_signals if not hasattr(self.worker, s)]
+                if missing:
+                    msg = f"[SIGNAL HEALTH] Worker missing signals: {', '.join(missing)} - findings may not reach GUI"
+                    self.log_area.append(msg)
+                    logging.error(msg)
+            except Exception as e:
+                logging.error(f"Signal health check failed: {e}")
+
+        def add_finding(self, vuln):
+            # Issue N3: Check if vulnerability is marked as false positive.
+            # Mark the finding instead of dropping it so the "Show False Positives"
+            # toggle can reveal previously-filtered findings at display time.
+            if self.fp_db and self.fp_db.is_fp_sync(vuln):
+                vuln['is_false_positive'] = True
+                logging.info(f"[FP MARK] Marked FP finding in ScanTab: {vuln.get('type')} at {vuln.get('url')} parameter: {vuln.get('parameter', 'N/A')}")
 
             # Deduplicate by content signature: validation updates, gray-zone state
             # changes, and repeat emissions should update the existing row instead of
@@ -90551,6 +90921,24 @@ if _is_main_process:
                 except Exception as e:
                     logging.error(f"Failed to call MainWindow.on_finding: {e}")
     
+        def _rebuild_findings_pagination(self):
+            """Rebuild page_map from all_findings respecting the FP filter toggle."""
+            show_fp = self.show_fp_cb.isChecked() if hasattr(self, 'show_fp_cb') else False
+            self.page_map = {}
+            visible = [v for v in self.all_findings
+                       if show_fp or not v.get('is_false_positive')]
+            for idx, vuln in enumerate(visible):
+                fid = vuln.get('_finding_id')
+                if fid is None:
+                    continue
+                page_num = idx // self.page_size
+                self.page_map.setdefault(page_num, []).append(fid)
+            # Clamp current page to valid range
+            total_pages = len(self.page_map) if self.page_map else 1
+            if self.current_page >= total_pages:
+                self.current_page = max(0, total_pages - 1)
+            self.update_findings_table()
+
         def update_findings_table(self):
             """Update the findings table with paginated data using ID-based pagination"""
             # Clear current table
@@ -90570,6 +90958,10 @@ if _is_main_process:
             
                 vuln_type = vuln.get('type', '')
             
+                # Add visual indicator for pending_save findings (DB write failed)
+                if vuln.get('pending_save'):
+                    vuln_type = f"[PENDING SAVE] {vuln_type}"
+            
                 # Add visual indicator for gray zone findings
                 if vuln.get('gray_zone'):
                     vuln_type = f"[GRAY ZONE] {vuln_type}"
@@ -90582,6 +90974,13 @@ if _is_main_process:
                 self.findings_table.setItem(row, 5, QTableWidgetItem(vuln.get('cwe','')))
                 self.findings_table.item(row, 0).setData(Qt.UserRole, vuln)
             
+                # Add color coding for pending_save findings (DB write failed)
+                if vuln.get('pending_save'):
+                    for col in range(6):
+                        item = self.findings_table.item(row, col)
+                        if item:
+                            item.setBackground(QColor(255, 200, 200))  # Light red background
+
                 # Add color coding for gray zone findings
                 if vuln.get('gray_zone'):
                     for col in range(6):
@@ -90594,7 +90993,9 @@ if _is_main_process:
     
         def update_pagination_info(self):
             """Update pagination label and button states using ID-based pagination"""
-            total_findings = len(self.all_findings)
+            show_fp = self.show_fp_cb.isChecked() if hasattr(self, 'show_fp_cb') else False
+            total_findings = sum(1 for v in self.all_findings
+                                 if show_fp or not v.get('is_false_positive'))
             total_pages = len(self.page_map) if self.page_map else 1
         
             if hasattr(self, 'pagination_label'):
@@ -90883,6 +91284,9 @@ if _is_main_process:
                     dlg = EvidenceDialog(vuln, self)
                     dlg.show()
         def scan_finished(self, report):
+            # Stop signal health monitoring timer
+            if hasattr(self, '_signal_health_timer'):
+                self._signal_health_timer.stop()
             self.start_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)
             self.pause_btn.setEnabled(False)
@@ -91628,7 +92032,7 @@ if _is_main_process:
     class MainWindow(QMainWindow):
         def __init__(self):
             QMainWindow.__init__(self)
-            self.setWindowTitle("UltraDAST v22.1 – Unstoppable Pentester")
+            self.setWindowTitle("UltraDAST v.22.2 – Unstoppable Pentester")
             self.resize(1600, 1000)
             # Set reasonable minimum size constraints (no maximum for full adjustability)
             self.setMinimumSize(1200, 800)
@@ -104686,7 +105090,6 @@ if _is_main_process:
                 except Exception as e:
                     logging.error(f"Failed to update scanner config in real-time: {e}")
             QMessageBox.information(self, "Settings Applied", "Configuration has been updated and saved to config.json.")
-
         def accept(self):
             """Accept dialog and return configuration"""
             self.current_config = self.get_config()
@@ -104873,7 +105276,7 @@ def launch_gui():
         sys.exit(1)
     # Import PyQt5 and define GUI classes AFTER checking availability
     # This must be done before any QWidget subclass is defined or instantiated
-    from PyQt5.QtWidgets import ( QHBoxLayout, QFormLayout,
+    from PyQt5.QtWidgets import ( QHBoxLayout,
                                     QPushButton, QLabel, QLineEdit, QPlainTextEdit, QTextEdit,
                                     QComboBox, QGroupBox, QTabWidget, QTableWidget,
                                     QTableWidgetItem, QMessageBox, QFileDialog, QSplitter, QDockWidget,
@@ -104908,7 +105311,7 @@ def main():
     parser.add_argument('target', nargs='?', help='Target URL to scan (e.g., https://example.com). Not required in GUI mode.')
     parser.add_argument('--config', help='Path to configuration file (JSON or YAML)', default=None)
     parser.add_argument('--maturity', choices=['passive', 'low_slow', 'aggressive', 'nuclear'],
-                        default='passive', help='Scan maturity level')
+                        default='aggressive', help='Scan maturity level')
     parser.add_argument('--dry-run', action='store_true', help='Run in dry-run mode (no actual attacks)')
     parser.add_argument('--gui', action='store_true', help='Launch GUI mode instead of command-line mode')
     parser.add_argument('--insecure', action='store_true', help='Disable SSL/TLS verification for non-scan HTTP (NVD, webhooks, Slack). Use only for authorized testing in isolated environments.')
