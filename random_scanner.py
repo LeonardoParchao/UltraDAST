@@ -3969,7 +3969,7 @@ def _stateless_payload_test_worker(task_data):
                                 'status': response_status(resp),
                                 'body': content,  # Include response body for detection
                                 'content_length': len(content),
-                                'headers': response_headers,
+                                'headers': resp_headers,
                                 'response_time': response_time,  # Include timing for time-based detection
                                 'vuln_type': vuln_type,  # Include vulnerability type
                                 'param_name': param_name,  # Include parameter name
@@ -3993,7 +3993,7 @@ def _stateless_payload_test_worker(task_data):
                                 'status': response_status(resp),
                                 'body': content,  # Include response body for detection
                                 'content_length': len(content),
-                                'headers': response_headers,
+                                'headers': resp_headers,
                                 'response_time': response_time,  # Include timing for time-based detection
                                 'vuln_type': vuln_type,  # Include vulnerability type
                                 'param_name': param_name,  # Include parameter name
@@ -4021,7 +4021,7 @@ def _stateless_payload_test_worker(task_data):
                                     'status': response_status(resp),
                                     'body': content,  # Include response body for detection
                                     'content_length': len(content),
-                                    'headers': response_headers,
+                                    'headers': resp_headers,
                                     'response_time': response_time,  # Include timing for time-based detection
                                     'vuln_type': vuln_type,  # Include vulnerability type
                                     'param_name': param_name,  # Include parameter name
@@ -4043,7 +4043,7 @@ def _stateless_payload_test_worker(task_data):
                                     'status': response_status(resp),
                                     'body': content,  # Include response body for detection
                                     'content_length': len(content),
-                                    'headers': response_headers,
+                                    'headers': resp_headers,
                                     'response_time': response_time,  # Include timing for time-based detection
                                     'vuln_type': vuln_type,  # Include vulnerability type
                                     'param_name': param_name,  # Include parameter name
@@ -21784,12 +21784,13 @@ class AdaptiveThrottler:
     - Gradually recovers when rate limiting subsides
     
     Separates concerns:
-    - Global throttling: Based on HTTP status codes (429, 503, 5xx) and global error rate
+    - Global throttling: Based on HTTP status codes (429, 430, 503, 5xx) and global error rate
     - Per-endpoint metrics: Tracks success rates per endpoint for intelligent concurrency
     - Response times: Used only for per-endpoint concurrency adjustment, not global rate
     
     Automatically adjusts request rates based on:
     - HTTP 429 (Too Many Requests) - aggressive backoff
+    - HTTP 430 (Vendor Security Rejection, e.g., Shopify) - aggressive backoff
     - HTTP 503 (Service Unavailable) - moderate backoff
     - Global error rate threshold - only throttle when global error rate exceeds threshold
     """
@@ -21867,7 +21868,35 @@ class AdaptiveThrottler:
                 # Check if we should abort (only after many consecutive throttles)
                 if self.consecutive_throttles >= self.abort_threshold:
                     logging.error(f"Excessive throttling ({self.consecutive_throttles} consecutive). Consider aborting.")
-                
+
+            elif status_code == 430:
+                # Vendor-specific security rejection (Shopify, etc.)
+                # Treat as rate limiting indicator similar to 429
+                self.consecutive_throttles += 1
+                self.consecutive_successes = 0
+                self.error_requests += 1
+                self.queue_mode = True
+                is_error = True
+
+                # Track in sliding window
+                self.response_window.append(False)  # False = error
+                if len(self.response_window) > self.recovery_window_size:
+                    self.response_window.pop(0)
+
+                # Apply backoff logic (same as 429)
+                if len(self.response_window) >= self.recovery_window_size:
+                    error_rate = 1.0 - (sum(self.response_window) / len(self.response_window))
+                    if error_rate > self.global_error_threshold:
+                        self.current_rate = max(self.min_rate, self.current_rate * self.backoff_multiplier)
+                        logging.error(f"Security rejection detected (430). Window error rate: {error_rate:.1%}. Reducing rate to {self.current_rate:.2f} req/s")
+                else:
+                    self.current_rate = max(self.min_rate, self.current_rate * self.backoff_multiplier)
+                    logging.error(f"Security rejection detected (430). Reducing rate to {self.current_rate:.2f} req/s")
+
+                # Check if we should abort (only after many consecutive throttles)
+                if self.consecutive_throttles >= self.abort_threshold:
+                    logging.error(f"Excessive throttling ({self.consecutive_throttles} consecutive). Consider aborting.")
+
             elif status_code == 503:
                 self.consecutive_throttles += 1
                 self.consecutive_successes = 0
@@ -38873,7 +38902,10 @@ class ValidationEngine(SharedEngineMixin):
                 # This ensures consistency between detection and validation
                 # Issue R55 fix: Use content-type-aware adapter for JSON, XML, and Protobuf responses
                 try:
-                    detector_result = Detector.xss_with_content_type_adapter(html, payload, None, norm_resp.headers, None, None)
+                    # Convert payload to string if it's a dict
+                    import json
+                    payload_str = json.dumps(payload) if isinstance(payload, dict) else str(payload)
+                    detector_result = Detector.xss_with_content_type_adapter(html, payload_str, None, norm_resp.headers, None, None)
                     if detector_result is None:
                         is_present = False
                         logging.info(f"XSS validation: Detector.xss returned None (likely Self-XSS or safe context)")
@@ -45081,9 +45113,11 @@ def decode_response_body(body, content_encoding='') -> str:
             import brotli
             raw = brotli.decompress(raw)
         except ImportError:
-            logging.error("brotli not installed; br body left encoded")
+            logging.debug("brotli not installed; br body left encoded")
         except Exception as e:
-            logging.error(f"brotli decompression failed: {e}")
+            # If decompression fails, use raw as-is (may be already decompressed or invalid brotli)
+            logging.debug(f"brotli decompression failed: {e}")
+            pass
     
     # Handle gzip encoding (both header-declared and magic byte detection)
     if 'gzip' in enc or (len(raw) >= 2 and raw[0:2] == b'\x1f\x8b'):
@@ -59116,7 +59150,7 @@ class InjectionEngine(SharedEngineMixin):
             
             # Use actual payload system from PAYLOADS dictionary
             for vuln_type, payloads in PAYLOADS.items():
-                if isinstance(payloads, dict) or isinstance(payloads[0], tuple) or vuln_type in ("JWT", "Cloud", "RaceCondition", "gRPC", "WebSocket"):
+                if isinstance(payloads, dict) or (payloads and isinstance(payloads[0], tuple)) or vuln_type in ("JWT", "Cloud", "RaceCondition", "gRPC", "WebSocket"):
                     continue  # Skip complex payload types for multiprocessing
                 
                 for payload in payloads:
@@ -59219,7 +59253,11 @@ class InjectionEngine(SharedEngineMixin):
                     if vuln_type == 'XSS':
                         # Issue R55 fix: Use content-type-aware adapter for JSON, XML, and Protobuf responses
                         response_headers = result.get('headers', {})
-                        detected_vuln = Detector.xss_with_content_type_adapter(response_body, result.get('payload'), None, response_headers, None, None)
+                        payload = result.get('payload')
+                        # Convert payload to string if it's a dict
+                        import json
+                        payload_str = json.dumps(payload) if isinstance(payload, dict) else str(payload)
+                        detected_vuln = Detector.xss_with_content_type_adapter(response_body, payload_str, None, response_headers, None, None)
                     elif vuln_type == 'SQLi':
                         detected_vuln = Detector.sqli(response_body, None, result.get('response_time'), None, None, None, None, None, result.get('payload'))
                     elif vuln_type == 'PathTraversal':
@@ -59524,8 +59562,9 @@ class InjectionEngine(SharedEngineMixin):
                 
                 if resp:
                     content_encoding = getattr(resp, '_content_encoding', response_headers(resp).get('Content-Encoding', ''))
-                    response_body = decode_response_body(response_body(resp), content_encoding)
-                    samples.append(response_body)
+                    response_body_data = get_response_text(resp) if resp else ''
+                    decoded_body = decode_response_body(response_body_data, content_encoding)
+                    samples.append(decoded_body)
                     
                     # Record content variance for this sample (Issue R12 fix)
                     if sample_num > 0 and len(samples) >= 2:
@@ -59533,7 +59572,7 @@ class InjectionEngine(SharedEngineMixin):
                         try:
                             from difflib import SequenceMatcher
                             normalized_first = Detector._normalize_html_dom(samples[0]) if samples[0] else ""
-                            normalized_current = Detector._normalize_html_dom(response_body) if response_body else ""
+                            normalized_current = Detector._normalize_html_dom(decoded_body) if decoded_body else ""
                             similarity = SequenceMatcher(None, normalized_first, normalized_current).ratio()
                             await self.baseline_cache.record_content_variance(endpoint_key, similarity)
                         except ImportError:
@@ -59696,18 +59735,19 @@ class InjectionEngine(SharedEngineMixin):
             # Handle gzip-compressed responses by decompressing before normalization
             # Use stored content-encoding for proper decompression
             content_encoding = getattr(resp, '_content_encoding', response_headers(resp).get('Content-Encoding', ''))
-            response_body = decode_response_body(response_body(resp), content_encoding)
-            
+            body_text = response_body(resp)
+            decoded_body = decode_response_body(body_text, content_encoding)
+
             await self.baseline_cache.set(key, {
-                'text': self.token_normalizer.normalize(response_body),
+                'text': self.token_normalizer.normalize(decoded_body),
                 'headers': Detector._normalize_headers(response_headers(resp)),
                 'status': response_status(resp),
                 'elapsed': elapsed
             })
-            
+
             # Store baseline in BaselineStore for consistency across detectors
             baseline_store = BaselineStore()
-            baseline_store.get_or_create(url, method, response_status(resp), response_headers(resp), response_body, elapsed)
+            baseline_store.get_or_create(url, method, response_status(resp), response_headers(resp), decoded_body, elapsed)
         tasks = [baseline_for(p) for p in self.crawler_engine._get_parameters_iterator()]
         done, pending = await safe_async_wait(tasks, timeout=240, return_when=asyncio.ALL_COMPLETED)
         if pending:
@@ -60833,7 +60873,10 @@ class InjectionEngine(SharedEngineMixin):
             result = None
             if vuln_type == "XSS":
                 # Issue R55 fix: Use content-type-aware adapter for JSON, XML, and Protobuf responses
-                xss_result = Detector.xss_with_content_type_adapter(html, payload, baseline_html, response_headers(resp), variant_to_original, fp_db=self.fp_db)
+                # Convert payload to string if it's a dict
+                import json
+                payload_str = json.dumps(payload) if isinstance(payload, dict) else str(payload)
+                xss_result = Detector.xss_with_content_type_adapter(html, payload_str, baseline_html, response_headers(resp), variant_to_original, fp_db=self.fp_db)
                 if xss_result:
                     result = {"type":"XSS","confidence":xss_result.get('confidence',70),"evidence":xss_result.get('evidence','')}
             elif vuln_type == "CRLF":
@@ -61640,10 +61683,10 @@ class InjectionEngine(SharedEngineMixin):
         if vuln_type == "XSS":
             # Issue R55 fix: Use content-type-aware adapter for JSON, XML, and Protobuf responses
             # Issue R9 fix: Pass None for variant_to_original as this path doesn't use obfuscate()
-            result = Detector.xss_with_content_type_adapter(html, payload, baseline_html, response_headers(resp), None, fp_db=self.fp_db)
-            # Convert payload to string for OOB_MARKER check
+            # Convert payload to string if it's a dict
             import json
             payload_str = json.dumps(payload) if isinstance(payload, dict) else str(payload)
+            result = Detector.xss_with_content_type_adapter(html, payload_str, baseline_html, response_headers(resp), None, fp_db=self.fp_db)
             if not result and OOB_MARKER in payload_str:
                 await asyncio.sleep(0.5)
                 try:
@@ -62491,7 +62534,10 @@ class InjectionEngine(SharedEngineMixin):
         elif vuln_type == "Polyglot":
             # Issue R55 fix: Use content-type-aware adapter for JSON, XML, and Protobuf responses
             # Issue R9 fix: Pass None for variant_to_original as this path doesn't use obfuscate()
-            xss_result = Detector.xss_with_content_type_adapter(html, payload, baseline_html, None, None, fp_db=self.fp_db)
+            # Convert payload to string if it's a dict
+            import json
+            payload_str = json.dumps(payload) if isinstance(payload, dict) else str(payload)
+            xss_result = Detector.xss_with_content_type_adapter(html, payload_str, baseline_html, None, None, fp_db=self.fp_db)
             # Polyglot doesn't typically use time-based, so pass None for time parameters
             # Issue U11 fix: Pass payload for grammar-based detection
             sqli_result = Detector.sqli(html, baseline_html, None, None, None, None, None, None, payload)
@@ -65680,7 +65726,7 @@ class InjectionEngine(SharedEngineMixin):
                     await session_manager.update_session_from_response(session_id, resp)
                 else:
                     resp = await self._async_fetch(change_email_url, method='POST', data=change_data)
-                if resp and resp.get('status') == 200:
+                if resp and (resp.status if hasattr(resp, 'status') else resp.get('status', 0)) == 200:
                     results["email_changed"] = True
                     results["race_won"] = True
                     logging.info(f"[TOKEN VALIDATION] Email changed to {new_email} during OTP window")
@@ -65742,7 +65788,7 @@ class InjectionEngine(SharedEngineMixin):
                 else:
                     resp = await self._async_fetch(initiate_url, method='POST', data=initiate_data)
                 
-                if resp and resp.get('status') == 200:
+                if resp and (resp.status if hasattr(resp, 'status') else resp.get('status', 0)) == 200:
                     results["initiate_success"] = True
                     try:
                         json_data = await self._parse_response_json_async(resp)
@@ -65771,7 +65817,7 @@ class InjectionEngine(SharedEngineMixin):
                 else:
                     resp = await self._async_fetch(confirm_url, method='POST', data=confirm_data)
                 
-                if resp and resp.get('status') == 200:
+                if resp and (resp.status if hasattr(resp, 'status') else resp.get('status', 0)) == 200:
                     results["confirm_success"] = True
                     try:
                         response_data = await self._parse_response_json_async(resp)
@@ -67531,8 +67577,8 @@ class InjectionEngine(SharedEngineMixin):
                 # Update session from response
                 await session_manager.update_session_from_response(session_id, resp)
                 
-                if resp and resp.get('status') == 200:
-                    response_text = resp.get('text', resp.get('_body', '')).lower()
+                if resp and resp.status == 200:
+                    response_text = resp.text.lower()
                     if 'order confirmed' in response_text or 'payment processed' in response_text:
                         vuln = {
                             "type": "Price Tampering Vulnerability",
@@ -68099,7 +68145,7 @@ class InjectionEngine(SharedEngineMixin):
                         new_url = url[:match.start(1)] + test_id + url[match.end(1):]
                         if new_url in all_urls: continue
                         resp = await self._async_fetch(new_url, request_type='active')
-                        if resp and resp.get('status') == 200 and len(resp.get('_body', '')) > 100:
+                        if resp and resp.status == 200 and len(resp.text) > 100:
                             id_responses[test_id] = resp
                     
                     # Only analyze IDOR if we have at least three successful responses with distinct IDs
@@ -68108,7 +68154,7 @@ class InjectionEngine(SharedEngineMixin):
                         def extract_user_identifiers(resp):
                             """Extract user-identifiable fields from response"""
                             import re
-                            resp_text = decode_response_body(resp.get('_body', ''))
+                            resp_text = resp.text
                             
                             identifiers = {}
                             
@@ -68190,7 +68236,7 @@ class InjectionEngine(SharedEngineMixin):
                             resp_orig = await self._async_fetch(url, request_type='active')
                             if resp_orig:
                                 for test_id, resp in id_responses.items():
-                                    if self.token_normalizer.normalize(resp.get('_body', '')) != self.token_normalizer.normalize(resp_orig.get('_body', '')):
+                                    if self.token_normalizer.normalize(resp.text) != self.token_normalizer.normalize(resp_orig.text):
                                         evidence = f"Access to different IDs revealed distinct user data: {', '.join(diff_details)}"
                                         await self._add_vulnerability({
                                             "type":"IDOR","url":url,"parameter":f"ID {uid}",
@@ -68223,7 +68269,7 @@ class InjectionEngine(SharedEngineMixin):
                     resp_base = await self._async_fetch(url, method='POST', data={pname: '1'})
                     if resp_base:
                         resp_test = await self._async_fetch(url, method='POST', data={pname: '9999'})
-                        if resp_test and resp_test.get('status') == 200 and self.token_normalizer.normalize(resp_test.get('_body', '')) != self.token_normalizer.normalize(resp_base.get('_body', '')):
+                        if resp_test and resp_test.status == 200 and self.token_normalizer.normalize(resp_test.text) != self.token_normalizer.normalize(resp_base.text):
                             vuln = {
                                 "type":"IDOR (Param)","url":url,"parameter":pname,
                                 "evidence":"Parameter change gave different response",
@@ -68363,7 +68409,7 @@ class InjectionEngine(SharedEngineMixin):
                 else:
                     data = {pname: 'test', f'{bulk_param}[]': test_ids}
                     resp = await self._async_fetch(url, method='POST', data=data)
-                if resp and resp.get('status') == 200:
+                if resp and (resp.status if hasattr(resp, 'status') else resp.get('status', 0)) == 200:
                     await self._add_vulnerability({
                         "type":"Array-based Bulk IDOR","url":url,"parameter":pname,
                         "evidence":f"Bulk access granted to array of IDs via '{bulk_param}' parameter including unrelated ones",
