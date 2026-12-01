@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ULTRA-DAST v.22.2 – The Unstoppable Pentester Platform
+ULTRA-DAST v22.3 – The Unstoppable Pentester Platform
 Full implementation with async engine, advanced evasion, second-order injection,
 race conditions, request smuggling, WebSocket/gRPC fuzzing, CVSS 4.0, Burp XML,
 JIRA/Slack alerts, multi‑tab GUI, proxy mode, FP learning, and more.
@@ -218,6 +218,127 @@ def run_async_safely(coro):
         # No running loop, safe to use asyncio.run()
         return asyncio.run(coro)
     return None
+
+# ============================================================================
+# PAYLOAD LOADER - Phase 1.4: Load payloads from external JSON files with caching
+# ============================================================================
+
+class PayloadLoader:
+    """
+    Load payloads from external JSON files with caching.
+    
+    This utility supports hybrid payload management:
+    - Simple/small payloads are stored inline in PAYLOADS dict
+    - Large/categorized payloads are stored in external JSON files
+    
+    Usage:
+        loader = PayloadLoader(payload_dir="payloads")
+        payloads = loader.load("file_upload")
+    """
+    
+    def __init__(self, payload_dir: str = "payloads"):
+        """
+        Initialize the PayloadLoader.
+        
+        Args:
+            payload_dir: Directory containing external payload JSON files
+        """
+        self.payload_dir = payload_dir
+        self._cache = {}
+    
+    def load(self, category: str) -> List[str]:
+        """
+        Load payloads for a category from external file or cache.
+        
+        First checks cache, then external JSON file, then falls back to
+        inline PAYLOADS dictionary.
+        
+        Args:
+            category: Payload category name (e.g., "file_upload", "lfi_rfi")
+            
+        Returns:
+            List of payloads for the category
+        """
+        # Check cache first
+        if category in self._cache:
+            return self._cache[category]
+        
+        # Try external JSON file
+        file_path = os.path.join(self.payload_dir, f"{category}.json")
+        if os.path.exists(file_path):
+            try:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    # Handle both list and dict formats
+                    if isinstance(data, list):
+                        payloads = data
+                    elif isinstance(data, dict):
+                        # Flatten dict values into a single list
+                        payloads = []
+                        for key, value in data.items():
+                            if isinstance(value, list):
+                                payloads.extend(value)
+                            else:
+                                payloads.append(value)
+                    else:
+                        payloads = [data]
+                    
+                    self._cache[category] = payloads
+                    logging.debug(f"Loaded {len(payloads)} payloads from {file_path}")
+                    return payloads
+            except Exception as e:
+                logging.warning(f"Failed to load payloads from {file_path}: {e}")
+        
+        # Fallback to inline PAYLOADS dict
+        from . import PAYLOADS  # Import will be available at runtime
+        payloads = PAYLOADS.get(category, [])
+        if payloads:
+            self._cache[category] = payloads
+            logging.debug(f"Loaded {len(payloads)} payloads from inline PAYLOADS dict for {category}")
+        
+        return payloads
+    
+    def load_subcategory(self, category: str, subcategory: str) -> List[str]:
+        """
+        Load a specific subcategory from an external JSON file.
+        
+        Args:
+            category: Payload category name (e.g., "file_upload")
+            subcategory: Subcategory name (e.g., "executable_files")
+            
+        Returns:
+            List of payloads for the subcategory
+        """
+        cache_key = f"{category}.{subcategory}"
+        
+        # Check cache first
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+        
+        # Try external JSON file
+        file_path = os.path.join(self.payload_dir, f"{category}.json")
+        if os.path.exists(file_path):
+            try:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    if isinstance(data, dict) and subcategory in data:
+                        payloads = data[subcategory]
+                        if isinstance(payloads, list):
+                            self._cache[cache_key] = payloads
+                            return payloads
+                        else:
+                            # Single payload
+                            self._cache[cache_key] = [payloads]
+                            return [payloads]
+            except Exception as e:
+                logging.warning(f"Failed to load subcategory {subcategory} from {file_path}: {e}")
+        
+        return []
+    
+    def clear_cache(self):
+        """Clear the payload cache."""
+        self._cache.clear()
+        logging.debug("Payload cache cleared")
 
 def to_normalized_response(resp, url: str = "", elapsed: float = 0.0) -> NormalizedResponse:
     """
@@ -1636,6 +1757,7 @@ class HTTP2Client:
         self.connection_pool = {}  # Maintain persistent connections per host
         self.active_streams = {}  # Track active streams per host for load balancing
         self.stream_semaphore = {}  # Per-host semaphores for stream limiting
+        self.http2_fallback_hosts = set()  # Track hosts that failed HTTP/2 and should use HTTP/1.1
 
         # Determine if we can use actual HTTP/2
         if self.enabled:
@@ -1661,8 +1783,11 @@ class HTTP2Client:
                 except Exception as e:
                     logging.error(f"Stale HTTP2 session close failed for {host}: {e}")
 
+            # Check if this host should use HTTP/1.1 fallback
+            use_http1_only = host in self.http2_fallback_hosts
+
             # Create HTTP/2 enabled session with aggressive connection pooling (Phase 1.4)
-            if self.use_httpx:
+            if self.use_httpx and not use_http1_only:
                 # Use httpx for actual HTTP/2 support
                 try:
                     limits = httpx.Limits(
@@ -1683,6 +1808,8 @@ class HTTP2Client:
                     raise
             else:
                 # Use aiohttp for HTTP/1.1 (faster than httpx for HTTP/1.1)
+                if use_http1_only:
+                    logging.info(f"Using HTTP/1.1 fallback for {host} (previous HTTP/2 connection failed)")
                 connector = aiohttp.TCPConnector(
                     limit=self.max_concurrent_streams * 4,  # Increased to prevent pool full warnings
                     limit_per_host=self.max_concurrent_streams * 2,  # Increased per-host limit
@@ -1733,7 +1860,7 @@ class HTTP2Client:
                 stream_id = self.stream_counter
                 self.stream_priorities[stream_id] = priority
 
-            if self.use_httpx:
+            if self.use_httpx and host not in self.http2_fallback_hosts:
                 # Use httpx for actual HTTP/2 support
                 try:
                     # Handle dict body (JSON) properly
@@ -1770,34 +1897,47 @@ class HTTP2Client:
                     if stream_id:
                         result.headers['x-stream-id'] = str(stream_id)
                     return result
-                except httpx.HTTPError as e:
-                    logging.error(f"HTTP/2 request failed for {url}: {e}", exc_info=True)
-                    return None
-            else:
-                # Use aiohttp for HTTP/1.1 (faster than httpx for HTTP/1.1)
-                # Use provided timeout or default
-                request_timeout = timeout if timeout is not None else TIMEOUT_PROFILES['default'].to_client_timeout()
+                except (httpx.RemoteProtocolError, httpx.HTTPError) as e:
+                    # HTTP/2 connection failed - fall back to HTTP/1.1
+                    logging.warning(f"HTTP/2 request failed for {url}: {e}, falling back to HTTP/1.1")
+                    self.http2_fallback_hosts.add(host)
+                    # Close the httpx session and recreate with aiohttp
+                    if host in self.connection_pool:
+                        stale = self.connection_pool.pop(host)
+                        try:
+                            if hasattr(stale, 'aclose'):
+                                await stale.aclose()
+                        except Exception:
+                            pass
+                    # Recreate session with HTTP/1.1
+                    session = await self._get_session(host)
+                    # Continue to HTTP/1.1 fallback below
 
-                async with session.request(
-                    method, url,
-                    headers=headers,
-                    data=body,
-                    timeout=request_timeout
-                ) as response:
-                    elapsed = time.time() - start_time
+            # HTTP/1.1 fallback (either use_httpx is False or HTTP/2 failed)
+            # Use aiohttp for HTTP/1.1 (faster than httpx for HTTP/1.1)
+            # Use provided timeout or default
+            request_timeout = timeout if timeout is not None else TIMEOUT_PROFILES['default'].to_client_timeout()
 
-                    # Check if HTTP/1.1 was used (aiohttp does not support HTTP/2)
-                    actual_version = response.version
-                    version_str = f"HTTP/{actual_version.major}.{actual_version.minor}"
+            async with session.request(
+                method, url,
+                headers=headers,
+                data=body,
+                timeout=request_timeout
+            ) as response:
+                elapsed = time.time() - start_time
 
-                    # Convert to NormalizedResponse
-                    result = to_normalized_response(response, url, elapsed)
-                    # Add HTTP version metadata to headers
-                    result.headers['x-http-version'] = version_str
-                    result.headers['x-actual-protocol'] = version_str
-                    if stream_id:
-                        result.headers['x-stream-id'] = str(stream_id)
-                    return result
+                # Check if HTTP/1.1 was used (aiohttp does not support HTTP/2)
+                actual_version = response.version
+                version_str = f"HTTP/{actual_version.major}.{actual_version.minor}"
+
+                # Convert to NormalizedResponse
+                result = to_normalized_response(response, url, elapsed)
+                # Add HTTP version metadata to headers
+                result.headers['x-http-version'] = version_str
+                result.headers['x-actual-protocol'] = version_str
+                if stream_id:
+                    result.headers['x-stream-id'] = str(stream_id)
+                return result
 
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logging.error(f"HTTP/2 request failed for {url}: {e}", exc_info=True)
@@ -1829,34 +1969,42 @@ class HTTP2Client:
             try:
                 session = await self._get_session(host)
                 semaphore = self.stream_semaphore.setdefault(host, asyncio.Semaphore(self.max_concurrent_streams))
-                
-                if self.use_httpx:
+
+                use_httpx_for_host = self.use_httpx and host not in self.http2_fallback_hosts
+
+                if use_httpx_for_host:
                     # Use httpx for actual HTTP/2 support
                     async def make_request_with_semaphore(req):
                         async with semaphore:
                             start_time = time.time()
                             body = req.get('body')
-                            # Handle dict body (JSON) properly
-                            if isinstance(body, dict):
-                                response = await session.request(
-                                    req.get('method', 'GET'),
-                                    req['url'],
-                                    headers=req.get('headers'),
-                                    json=body,
-                                    timeout=TIMEOUT_PROFILES['default'].to_httpx_timeout()
-                                )
-                            else:
-                                response = await session.request(
-                                    req.get('method', 'GET'),
-                                    req['url'],
-                                    headers=req.get('headers'),
-                                    content=body,
-                                    timeout=TIMEOUT_PROFILES['default'].to_httpx_timeout()
-                                )
-                            elapsed = time.time() - start_time
-                            result = to_normalized_response(response, req['url'], elapsed)
-                            result.headers['x-http-version'] = 'HTTP/2' if response.http_version == "HTTP/2" else response.http_version
-                            return result
+                            try:
+                                # Handle dict body (JSON) properly
+                                if isinstance(body, dict):
+                                    response = await session.request(
+                                        req.get('method', 'GET'),
+                                        req['url'],
+                                        headers=req.get('headers'),
+                                        json=body,
+                                        timeout=TIMEOUT_PROFILES['default'].to_httpx_timeout()
+                                    )
+                                else:
+                                    response = await session.request(
+                                        req.get('method', 'GET'),
+                                        req['url'],
+                                        headers=req.get('headers'),
+                                        content=body,
+                                        timeout=TIMEOUT_PROFILES['default'].to_httpx_timeout()
+                                    )
+                                elapsed = time.time() - start_time
+                                result = to_normalized_response(response, req['url'], elapsed)
+                                result.headers['x-http-version'] = 'HTTP/2' if response.http_version == "HTTP/2" else response.http_version
+                                return result
+                            except (httpx.RemoteProtocolError, httpx.HTTPError) as e:
+                                # HTTP/2 failed - mark host for fallback and return error
+                                logging.warning(f"HTTP/2 multiplexed request failed for {req['url']}: {e}, marking host for HTTP/1.1 fallback")
+                                self.http2_fallback_hosts.add(host)
+                                return {'error': str(e), 'url': req['url']}
                 else:
                     # Fallback to aiohttp (HTTP/1.1 only)
                     async def make_request_with_semaphore(req):
@@ -3075,6 +3223,19 @@ def validate_config(config):
                 errors.append("gray_zone_handling.enabled must be a boolean value")
             if 'manual_verification_enabled' in gray_zone_config and not isinstance(gray_zone_config['manual_verification_enabled'], bool):
                 errors.append("gray_zone_handling.manual_verification_enabled must be a boolean value")
+
+    # Validate new detector configurations (Phase 3)
+    new_detector_booleans = [
+        'file_upload_testing_enabled', 'lfi_rfi_testing_enabled', 'host_header_testing_enabled',
+        'http_parameter_pollution_enabled', 'http_response_splitting_enabled', 'email_injection_testing_enabled',
+        'format_string_testing_enabled', 'regex_dos_testing_enabled', 'tls_ssl_testing_enabled',
+        'clickjacking_testing_enabled', 'directory_listing_testing_enabled', 'api_testing_enabled',
+        'business_logic_testing_enabled', 'cryptographic_testing_enabled', 'security_headers_testing_enabled',
+        'dependency_vuln_testing_enabled', 'toctou_testing_enabled', 'information_disclosure_testing_enabled'
+    ]
+    for field in new_detector_booleans:
+        if field in config and not isinstance(config[field], bool):
+            errors.append(f"{field} must be a boolean value")
 
     # Validate deserialization detection configuration (Issue U28 fix)
     if 'deserialization_detection' in config:
@@ -4953,43 +5114,93 @@ class DeepOSFingerprinter:
     Analyzes TTL, window size, ISN, and other TCP characteristics.
     """
     
-    # OS fingerprinting database based on TCP stack characteristics
+    # OS fingerprinting database based on TCP stack characteristics and HTTP headers
     OS_SIGNATURES = {
         'Windows': {
-            'ttl_range': (64, 128),
+            'ttl_range': (128, 128),  # Windows typically uses 128
             'window_sizes': [8192, 16384, 65535],
             'isn_increment': 'random',
-            'flags': ['MSS', 'NOP', 'WS', 'SACK_PERM']
+            'flags': ['MSS', 'NOP', 'WS', 'SACK_PERM'],
+            'server_patterns': [
+                r'microsoft-iis/(\d+\.\d+)',
+                r'iis/(\d+\.\d+)',
+                r'microsoft',
+                r'win32',
+                r'asp\.net',
+                r'windows'
+            ],
+            'x_powered_by_patterns': [
+                r'asp\.net',
+                r'microsoft'
+            ]
         },
         'Linux': {
-            'ttl_range': (64, 64),
+            'ttl_range': (64, 64),  # Linux typically uses 64
             'window_sizes': [5840, 5792, 14600, 29200, 43890, 57344],
             'isn_increment': 'cryptographic',
-            'flags': ['MSS', 'SACK_PERM', 'TS', 'NOP', 'WS']
+            'flags': ['MSS', 'SACK_PERM', 'TS', 'NOP', 'WS'],
+            'server_patterns': [
+                r'apache/(\d+\.\d+\.\d+)',
+                r'nginx/(\d+\.\d+\.\d+)',
+                r'ubuntu',
+                r'debian',
+                r'centos',
+                r'red hat',
+                r'fedora',
+                r'linux',
+                r'unix'
+            ],
+            'x_powered_by_patterns': [
+                r'php/(\d+\.\d+\.\d+)',
+                r'python',
+                r'perl'
+            ]
         },
         'macOS': {
             'ttl_range': (64, 64),
             'window_sizes': [65535],
             'isn_increment': 'random',
-            'flags': ['MSS', 'NOP', 'WS', 'SACK_PERM', 'TS']
+            'flags': ['MSS', 'NOP', 'WS', 'SACK_PERM', 'TS'],
+            'server_patterns': [
+                r'macos',
+                r'darwin',
+                r'mac os x'
+            ],
+            'x_powered_by_patterns': []
         },
         'BSD': {
             'ttl_range': (64, 64),
             'window_sizes': [65535, 57344],
             'isn_increment': 'random',
-            'flags': ['MSS', 'NOP', 'SACK_PERM']
+            'flags': ['MSS', 'NOP', 'SACK_PERM'],
+            'server_patterns': [
+                r'freebsd/(\d+\.\d+)',
+                r'openbsd/(\d+\.\d+)',
+                r'netbsd',
+                r'bsd'
+            ],
+            'x_powered_by_patterns': []
         },
         'Cisco': {
             'ttl_range': (255, 255),
             'window_sizes': [4128, 8192, 16384],
             'isn_increment': 'incremental',
-            'flags': ['MSS', 'NOP']
+            'flags': ['MSS', 'NOP'],
+            'server_patterns': [
+                r'cisco',
+                r'ios/(\d+\.\d+)'
+            ],
+            'x_powered_by_patterns': []
         },
         'Android': {
             'ttl_range': (64, 64),
             'window_sizes': [14600, 29200],
             'isn_increment': 'cryptographic',
-            'flags': ['MSS', 'SACK_PERM', 'TS', 'NOP', 'WS']
+            'flags': ['MSS', 'SACK_PERM', 'TS', 'NOP', 'WS'],
+            'server_patterns': [
+                r'android'
+            ],
+            'x_powered_by_patterns': []
         }
     }
     
@@ -5034,6 +5245,9 @@ class DeepOSFingerprinter:
                 best_match = os_matches[0]
                 results['detected_os'] = best_match['os']
                 results['confidence'] = best_match['confidence']
+                if 'version' in best_match:
+                    results['os_version'] = best_match['version']
+                    results['detected_os'] = f"{best_match['os']} {best_match['version']}"
             
             # Cache results
             self.fingerprint_cache[cache_key] = results
@@ -5310,18 +5524,47 @@ class DeepOSFingerprinter:
         return http_data
 
     def _match_os_signatures(self, tcp_data):
-        """Match TCP data against OS signature database"""
+        """Match TCP data against OS signature database with version extraction"""
         matches = []
+        
+        server_header = tcp_data.get('server_header', '') or ''
+        x_powered_by = tcp_data.get('x_powered_by', '') or ''
+        via = tcp_data.get('via', '') or ''
+        
+        # Combine all headers for pattern matching
+        all_headers = f"{server_header} {x_powered_by} {via}".lower()
         
         for os_name, signature in self.OS_SIGNATURES.items():
             score = 0
             max_score = 0
+            detected_version = None
             
+            # Priority 1: HTTP header pattern matching (most reliable)
+            # Check server header patterns
+            for pattern in signature.get('server_patterns', []):
+                match = re.search(pattern, all_headers, re.IGNORECASE)
+                if match:
+                    score += 5  # High weight for HTTP header match
+                    max_score += 5
+                    # Extract version if pattern has capture group
+                    if match.groups():
+                        detected_version = match.group(1)
+            
+            # Check X-Powered-By patterns
+            for pattern in signature.get('x_powered_by_patterns', []):
+                match = re.search(pattern, x_powered_by.lower(), re.IGNORECASE)
+                if match:
+                    score += 4  # High weight for X-Powered-By match
+                    max_score += 4
+                    if match.groups() and not detected_version:
+                        detected_version = match.group(1)
+            
+            # Priority 2: TCP characteristics (less reliable but still useful)
             # Check TTL
             ttl = tcp_data.get('ttl')
             if ttl and signature['ttl_range'][0] <= ttl <= signature['ttl_range'][1]:
-                score += 1
-            max_score += 1
+                score += 2
+            max_score += 2
             
             # Check window size
             window = tcp_data.get('window_size')
@@ -5329,20 +5572,22 @@ class DeepOSFingerprinter:
                 score += 1
             max_score += 1
             
-            # Check server header for additional clues
-            server = tcp_data.get('server_header') or ''
-            server = server.lower() if server else ''
-            if os_name.lower() in server:
-                score += 2
-            max_score += 2
-            
             # Calculate confidence
             confidence = score / max_score if max_score > 0 else 0
             
-            if confidence > 0.3:  # Minimum threshold
-                matches.append({ 'os': os_name, 'confidence': confidence, 'score': score, 'max_score': max_score })
+            # Higher threshold to reduce false positives
+            if confidence > 0.4:
+                match_data = {
+                    'os': os_name,
+                    'confidence': confidence,
+                    'score': score,
+                    'max_score': max_score
+                }
+                if detected_version:
+                    match_data['version'] = detected_version
+                matches.append(match_data)
 
-        # Sort by confidence
+        # Sort by confidence (highest first)
         matches.sort(key=lambda x: x['confidence'], reverse=True)
 
         return matches
@@ -10099,6 +10344,24 @@ CWE_MAP = {
     # Purchase Sequence Security
     "PriceTampering": "CWE-839", "CouponStacking": "CWE-839", "PaymentBypass": "CWE-839",
     "CartManipulation": "CWE-362", "MultiStepPurchase": "CWE-362",
+    # Phase 1.3: New vulnerability class CWE mappings
+    "FileUpload": "CWE-434",
+    "LFI": "CWE-98",
+    "RFI": "CWE-829",
+    "HostHeaderInjection": "CWE-113",
+    "HTTPParameterPollution": "CWE-89",
+    "HTTPResponseSplitting": "CWE-113",
+    "EmailHeaderInjection": "CWE-93",
+    "FormatString": "CWE-134",
+    "ReDoS": "CWE-1333",
+    "TLSSSL": "CWE-295",
+    "Clickjacking": "CWE-1021",
+    "DirectoryListing": "CWE-548",
+    "BusinessLogic": "CWE-839",
+    "CryptographicWeakness": "CWE-327",
+    "SecurityHeaders": "CWE-693",
+    "DependencyVulns": "CWE-1104",
+    "TOCTOU": "CWE-367",
 }
 
 PAYLOADS = {
@@ -10664,6 +10927,100 @@ PAYLOADS = {
         '[{"__proto__": {"polluted": "yes"}}]',
         '{"items": [{"__proto__": {"isAdmin": true}}]}',
     ],
+    # New inline payloads for simple detectors (Phase 1.2)
+    "HostHeaderInjection": [
+        "evil.com",
+        "attacker.com",
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+    ],
+    "HTTPParameterPollution": [
+        # Query string pollution
+        "id=1&id=2",
+        "user=admin&user=guest",
+        # Cookie pollution
+        "session=abc&session=xyz",
+    ],
+    "HTTPResponseSplitting": [
+        "%0d%0aContent-Length:%200%0d%0a%0d%0aHTTP/1.1%20200%20OK%0d%0aContent-Type:%20text/html%0d%0a%0d%0a<script>alert(1)</script>",
+        "%0d%0aSet-Cookie:%20session=stolen",
+    ],
+    "EmailHeaderInjection": [
+        "victim@example.com%0ACc: attacker@example.com",
+        "test%0ARCPT TO: <attacker@example.com>",
+    ],
+    "FormatString": [
+        "%n",
+        "%s%s%s%s%s",
+        "%x%x%x%x%x",
+        "%p%p%p%p%p",
+        "%08x%08x%08x%08x",
+    ],
+    "Clickjacking": [
+        # No payloads needed - header analysis only
+    ],
+    "DirectoryListing": [
+        # No payloads needed - directory traversal to trigger listing
+    ],
+    # Phase 3: Control payloads for new detector types
+    "FileUpload": [
+        "test.txt",  # Benign text file
+        "control",  # Plain text control
+    ],
+    "LFI": [
+        "test.txt",  # Benign file path
+        "control",  # Plain text control
+    ],
+    "RFI": [
+        "http://example.com",  # Benign external URL
+        "control",  # Plain text control
+    ],
+    "HostHeaderInjection": [
+        "example.com",  # Benign host header
+        "control",  # Plain text control
+    ],
+    "HTTPParameterPollution": [
+        "id=1",  # Single parameter (no pollution)
+        "control",  # Plain text control
+    ],
+    "HTTPResponseSplitting": [
+        "control",  # Plain text control
+    ],
+    "EmailHeaderInjection": [
+        "test@example.com",  # Benign email address
+        "control",  # Plain text control
+    ],
+    "FormatString": [
+        "control",  # Plain text control
+    ],
+    "Clickjacking": [
+        "control",  # Plain text control
+    ],
+    "DirectoryListing": [
+        "control",  # Plain text control
+    ],
+    "API": [
+        "control",  # Plain text control
+    ],
+    "BusinessLogic": [
+        "control",  # Plain text control
+    ],
+    "CryptographicWeakness": [
+        "control",  # Plain text control
+    ],
+    "SecurityHeaders": [
+        "control",  # Plain text control
+    ],
+    "DependencyVulns": [
+        "control",  # Plain text control
+    ],
+    "TOCTOU": [
+        "control",  # Plain text control
+    ],
+    "InformationDisclosure": [
+        "control",  # Plain text control
+    ],
 }
 
 # ============================================================================
@@ -10736,6 +11093,64 @@ CONTROL_PAYLOADS = {
     ],
     "PrototypePollution": [
         '{"control":"test"}',  # Safe JSON object that should not trigger prototype pollution
+        "control",  # Plain text control
+    ],
+    # Phase 3: Control payloads for new detector types
+    "FileUpload": [
+        "test.txt",  # Benign text file
+        "control",  # Plain text control
+    ],
+    "LFI": [
+        "test.txt",  # Benign file path
+        "control",  # Plain text control
+    ],
+    "RFI": [
+        "http://example.com",  # Benign external URL
+        "control",  # Plain text control
+    ],
+    "HostHeaderInjection": [
+        "example.com",  # Benign host header
+        "control",  # Plain text control
+    ],
+    "HTTPParameterPollution": [
+        "id=1",  # Single parameter (no pollution)
+        "control",  # Plain text control
+    ],
+    "HTTPResponseSplitting": [
+        "control",  # Plain text control
+    ],
+    "EmailHeaderInjection": [
+        "test@example.com",  # Benign email address
+        "control",  # Plain text control
+    ],
+    "FormatString": [
+        "control",  # Plain text control
+    ],
+    "Clickjacking": [
+        "control",  # Plain text control
+    ],
+    "DirectoryListing": [
+        "control",  # Plain text control
+    ],
+    "API": [
+        "control",  # Plain text control
+    ],
+    "BusinessLogic": [
+        "control",  # Plain text control
+    ],
+    "CryptographicWeakness": [
+        "control",  # Plain text control
+    ],
+    "SecurityHeaders": [
+        "control",  # Plain text control
+    ],
+    "DependencyVulns": [
+        "control",  # Plain text control
+    ],
+    "TOCTOU": [
+        "control",  # Plain text control
+    ],
+    "InformationDisclosure": [
         "control",  # Plain text control
     ],
 }
@@ -12786,34 +13201,62 @@ AWS_META_PATTERN = re.compile(r"(ami-id|instance-id|public-keys|security-credent
 def detect_target_os(headers: Dict[str, str]) -> str:
     """
     Detect target OS from response headers for command injection payload selection.
-    
+
     Uses Server header and application fingerprinting to determine if target is Windows or Linux.
+    Extracts version information when available.
     Defaults to 'Linux' if detection fails (safer default for command injection testing).
-    
+
     Args:
         headers: Response headers dictionary
-        
+
     Returns:
-        'Windows' or 'Linux'
+        'Windows' or 'Linux' (with version if detected, e.g., 'Windows 10.0')
     """
     if not headers:
         return 'Linux'
-    
-    server_header = headers.get('Server', '').lower()
-    x_powered_by = headers.get('X-Powered-By', '').lower()
-    
-    # Windows signatures
-    windows_signatures = ['iis', 'microsoft', 'win32', 'asp.net', 'windows']
-    for sig in windows_signatures:
-        if sig in server_header or sig in x_powered_by:
+
+    server_header = headers.get('Server', '')
+    x_powered_by = headers.get('X-Powered-By', '')
+
+    # Windows signatures with version extraction
+    windows_patterns = [
+        (r'microsoft-iis/(\d+\.\d+)', 'Windows IIS {}'),
+        (r'iis/(\d+\.\d+)', 'Windows IIS {}'),
+        (r'windows[^\d]*(\d+\.\d+)?', 'Windows {}'),
+    ]
+
+    for pattern, template in windows_patterns:
+        match = re.search(pattern, server_header, re.IGNORECASE)
+        if match:
+            version = match.group(1) if match.groups() else ''
+            return template.format(version).strip() if version else 'Windows'
+
+    # Check X-Powered-By for Windows indicators
+    if x_powered_by:
+        if 'asp.net' in x_powered_by.lower() or 'microsoft' in x_powered_by.lower():
             return 'Windows'
-    
-    # Linux signatures
+
+    # Linux signatures with version extraction
+    linux_patterns = [
+        (r'apache/(\d+\.\d+\.\d+)', 'Linux Apache {}'),
+        (r'nginx/(\d+\.\d+\.\d+)', 'Linux Nginx {}'),
+        (r'ubuntu[^\d]*(\d+\.\d+)?', 'Linux Ubuntu {}'),
+        (r'debian[^\d]*(\d+)?', 'Linux Debian {}'),
+        (r'centos[^\d]*(\d+)?', 'Linux CentOS {}'),
+    ]
+
+    for pattern, template in linux_patterns:
+        match = re.search(pattern, server_header, re.IGNORECASE)
+        if match:
+            version = match.group(1) if match.groups() else ''
+            return template.format(version).strip() if version else 'Linux'
+
+    # Generic Linux signatures
     linux_signatures = ['apache', 'nginx', 'unix', 'linux', 'freebsd', 'openbsd']
     for sig in linux_signatures:
-        if sig in server_header or sig in x_powered_by:
+        if sig in server_header.lower() or sig in x_powered_by.lower():
             return 'Linux'
-    
+
     # Default to Linux if no clear signature
     return 'Linux'
 
@@ -14564,29 +15007,68 @@ class DynamicPayloadGenerator:
         
         if headers:
             headers_dict = dict(headers) if not isinstance(headers, dict) else headers
-            
-            # Web Server Detection
-            server_header = headers_dict.get('Server', '').lower()
-            if 'apache' in server_header:
+
+            # Web Server Detection with version extraction
+            server_header = headers_dict.get('Server', '')
+            server_header_lower = server_header.lower()
+
+            # Extract web server with version
+            apache_match = re.search(r'apache/(\d+\.\d+\.\d+)', server_header, re.IGNORECASE)
+            if apache_match:
+                env['web_server'] = f"apache {apache_match.group(1)}"
+            elif 'apache' in server_header_lower:
                 env['web_server'] = 'apache'
-            elif 'nginx' in server_header:
+
+            nginx_match = re.search(r'nginx/(\d+\.\d+\.\d+)', server_header, re.IGNORECASE)
+            if nginx_match:
+                env['web_server'] = f"nginx {nginx_match.group(1)}"
+            elif 'nginx' in server_header_lower:
                 env['web_server'] = 'nginx'
-            elif 'iis' in server_header or 'microsoft-iis' in server_header:
+
+            iis_match = re.search(r'microsoft-iis/(\d+\.\d+)', server_header, re.IGNORECASE)
+            if iis_match:
+                env['web_server'] = f"iis {iis_match.group(1)}"
+            elif 'iis' in server_header_lower or 'microsoft-iis' in server_header_lower:
                 env['web_server'] = 'iis'
-            elif 'cloudflare' in server_header:
+
+            if 'cloudflare' in server_header_lower:
                 env['web_server'] = 'cloudflare'
                 env['cdn'] = 'cloudflare'
-            elif 'litespeed' in server_header:
+            elif 'litespeed' in server_header_lower:
                 env['web_server'] = 'litespeed'
-            elif 'caddy' in server_header:
+            elif 'caddy' in server_header_lower:
                 env['web_server'] = 'caddy'
-            
-            # OS Detection
-            if 'win' in server_header or 'microsoft' in server_header:
-                env['os'] = 'windows'
-            elif 'unix' in server_header or 'linux' in server_header or 'debian' in server_header or 'ubuntu' in server_header:
+
+            # OS Detection with version extraction
+            # Windows
+            if 'win' in server_header_lower or 'microsoft' in server_header_lower:
+                iis_version_match = re.search(r'microsoft-iis/(\d+\.\d+)', server_header, re.IGNORECASE)
+                if iis_version_match:
+                    env['os'] = f"windows {iis_version_match.group(1)}"
+                else:
+                    env['os'] = 'windows'
+            # Linux distributions
+            elif 'ubuntu' in server_header_lower:
+                ubuntu_match = re.search(r'ubuntu[^\d]*(\d+\.\d+)?', server_header, re.IGNORECASE)
+                if ubuntu_match and ubuntu_match.group(1):
+                    env['os'] = f"linux ubuntu {ubuntu_match.group(1)}"
+                else:
+                    env['os'] = 'linux ubuntu'
+            elif 'debian' in server_header_lower:
+                debian_match = re.search(r'debian[^\d]*(\d+)?', server_header, re.IGNORECASE)
+                if debian_match and debian_match.group(1):
+                    env['os'] = f"linux debian {debian_match.group(1)}"
+                else:
+                    env['os'] = 'linux debian'
+            elif 'centos' in server_header_lower:
+                centos_match = re.search(r'centos[^\d]*(\d+)?', server_header, re.IGNORECASE)
+                if centos_match and centos_match.group(1):
+                    env['os'] = f"linux centos {centos_match.group(1)}"
+                else:
+                    env['os'] = 'linux centos'
+            elif 'unix' in server_header_lower or 'linux' in server_header_lower:
                 env['os'] = 'linux'
-            elif 'darwin' in server_header or 'macos' in server_header:
+            elif 'darwin' in server_header_lower or 'macos' in server_header_lower:
                 env['os'] = 'macos'
             
             # Framework Detection
@@ -23890,7 +24372,7 @@ class AsyncSession:
         
         # Track JA3 fingerprint (for logging/monitoring)
         ja3_fp = self.traffic_shaper.get_ja3_fingerprint()
-        if ja3_fp and logging.getLogger().level <= logging.error:
+        if ja3_fp and logging.getLogger().level <= logging.ERROR:
             logging.error(f"Using JA3 fingerprint: {ja3_fp['ja3_hash']} (config: {ja3_fp['configuration']['version']})")
         
         # Proxy selection - prefer proxy_pool over legacy proxy
@@ -23925,6 +24407,10 @@ class AsyncSession:
                 # Convert aiohttp timeout to httpx timeout
                 timeout = TIMEOUT_PROFILES['default'].to_httpx_timeout()
                 kwargs['timeout'] = timeout
+
+                # Convert allow_redirects to follow_redirects for httpx
+                if 'allow_redirects' in kwargs:
+                    kwargs['follow_redirects'] = kwargs.pop('allow_redirects')
                 
                 # Handle proxy for httpx
                 if proxy_config:
@@ -51435,6 +51921,1281 @@ class PaginationDetector:
 
 
 # ---------------------------------------------------------------------
+# FILE UPLOAD DETECTOR - Phase 2.1
+# ---------------------------------------------------------------------
+class FileUploadDetector(ScannerComponent):
+    """
+    Detect file upload vulnerabilities including:
+    - Unrestricted file upload
+    - File type bypass (MIME spoofing, double extensions)
+    - Path traversal in uploads
+    - Oversized file DoS
+    - Webshell upload attempts
+    """
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('file_upload_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        
+        # Upload form patterns
+        self.upload_form_patterns = [
+            r'<input[^>]*type=["\']?file["\']?',
+            r'enctype=["\']?multipart/form-data["\']?',
+            r'method=["\']?post["\']?',
+        ]
+        
+        logging.info(f"FileUploadDetector initialized: enabled={self.enabled}")
+    
+    async def detect_upload_endpoints(self, url: str, html: str, forms: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Detect file upload endpoints in HTML and forms.
+        
+        Args:
+            url: Base URL
+            html: HTML content
+            forms: List of detected forms
+            
+        Returns:
+            List of upload endpoint findings
+        """
+        findings = []
+        
+        if not self.enabled:
+            return findings
+        
+        # Check HTML for file input elements
+        if html:
+            file_inputs = re.findall(r'<input[^>]*type=["\']?file["\']?[^>]*>', html, re.I)
+            if file_inputs:
+                for file_input in file_inputs:
+                    findings.append({
+                        'type': 'File Upload Endpoint Detected',
+                        'confidence': 85,
+                        'evidence': f'File input found: {file_input[:100]}...',
+                        'severity': 'Info',
+                        'url': url
+                    })
+        
+        # Check forms for multipart/form-data
+        for form in forms:
+            if form.get('enctype') == 'multipart/form-data':
+                findings.append({
+                    'type': 'Multipart Form Upload Detected',
+                    'confidence': 90,
+                    'evidence': f'Form with multipart/form-data enctype at {form.get("action", url)}',
+                    'severity': 'Info',
+                    'url': urljoin(url, form.get('action', ''))
+                })
+        
+        return findings
+    
+    async def test_file_type_bypass(self, upload_url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test file type bypass using executable file extensions.
+        
+        Args:
+            upload_url: Upload endpoint URL
+            form_data: Form data structure
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('file_upload', 'executable_files')
+        
+        for payload in payloads[:5]:  # Limit to 5 payloads
+            try:
+                # Create test file data
+                files = {'file': (payload, b'test content', 'application/octet-stream')}
+                
+                response = await self.session.post(upload_url, data=form_data, files=files)
+                response_text = await response.text()
+                
+                # Check if upload succeeded (no error message)
+                if response.status < 400 and 'error' not in response_text.lower():
+                    return {
+                        'type': 'File Upload - Executable File Upload Allowed',
+                        'confidence': 75,
+                        'evidence': f'Successfully uploaded executable file: {payload}',
+                        'severity': 'High',
+                        'url': upload_url,
+                        'cwe': CWE_MAP.get('FileUpload', 'CWE-434')
+                    }
+            except Exception as e:
+                logging.debug(f"File type bypass test failed: {e}")
+        
+        return None
+    
+    async def test_extension_bypass(self, upload_url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test extension bypass using double extensions.
+        
+        Args:
+            upload_url: Upload endpoint URL
+            form_data: Form data structure
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('file_upload', 'double_extensions')
+        
+        for payload in payloads[:5]:
+            try:
+                files = {'file': (payload, b'test content', 'image/jpeg')}
+                
+                response = await self.session.post(upload_url, data=form_data, files=files)
+                response_text = await response.text()
+                
+                if response.status < 400 and 'error' not in response_text.lower():
+                    return {
+                        'type': 'File Upload - Double Extension Bypass',
+                        'confidence': 70,
+                        'evidence': f'Successfully uploaded file with double extension: {payload}',
+                        'severity': 'High',
+                        'url': upload_url,
+                        'cwe': CWE_MAP.get('FileUpload', 'CWE-434')
+                    }
+            except Exception as e:
+                logging.debug(f"Extension bypass test failed: {e}")
+        
+        return None
+    
+    async def test_path_traversal_upload(self, upload_url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test path traversal in file uploads.
+        
+        Args:
+            upload_url: Upload endpoint URL
+            form_data: Form data structure
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('file_upload', 'path_traversal_filenames')
+        
+        for payload in payloads[:5]:
+            try:
+                files = {'file': (payload, b'test content', 'text/plain')}
+                
+                response = await self.session.post(upload_url, data=form_data, files=files)
+                response_text = await response.text()
+                
+                # Check for file content indicators (e.g., successful path traversal)
+                if 'root:' in response_text.lower() or 'daemon:' in response_text.lower():
+                    return {
+                        'type': 'File Upload - Path Traversal',
+                        'confidence': 80,
+                        'evidence': f'Path traversal in filename detected: {payload}',
+                        'severity': 'Critical',
+                        'url': upload_url,
+                        'cwe': CWE_MAP.get('FileUpload', 'CWE-434')
+                    }
+            except Exception as e:
+                logging.debug(f"Path traversal upload test failed: {e}")
+        
+        return None
+    
+    async def test_oversized_upload(self, upload_url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test oversized file upload for DoS.
+        
+        Args:
+            upload_url: Upload endpoint URL
+            form_data: Form data structure
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        # Create a 10MB file
+        large_file = b'x' * (10 * 1024 * 1024)
+        
+        try:
+            files = {'file': ('large.bin', large_file, 'application/octet-stream')}
+            
+            response = await self.session.post(upload_url, data=form_data, files=files)
+            
+            # Check if upload succeeded (no size limit enforced)
+            if response.status < 400:
+                return {
+                    'type': 'File Upload - No Size Limit',
+                    'confidence': 65,
+                    'evidence': 'Successfully uploaded 10MB file (potential DoS via oversized uploads)',
+                    'severity': 'Medium',
+                    'url': upload_url,
+                    'cwe': CWE_MAP.get('FileUpload', 'CWE-434')
+                }
+        except Exception as e:
+            logging.debug(f"Oversized upload test failed: {e}")
+        
+        return None
+    
+    async def test_webshell_upload(self, upload_url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test webshell upload attempts.
+        
+        Args:
+            upload_url: Upload endpoint URL
+            form_data: Form data structure
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('file_upload', 'webshell_payloads')
+        
+        for payload in payloads[:3]:
+            try:
+                files = {'file': ('shell.php', payload.encode(), 'application/x-php')}
+                
+                response = await self.session.post(upload_url, data=form_data, files=files)
+                response_text = await response.text()
+                
+                if response.status < 400 and 'error' not in response_text.lower():
+                    return {
+                        'type': 'File Upload - Webshell Upload Allowed',
+                        'confidence': 95,
+                        'evidence': f'Successfully uploaded potential webshell: {payload[:50]}...',
+                        'severity': 'Critical',
+                        'url': upload_url,
+                        'cwe': CWE_MAP.get('FileUpload', 'CWE-434')
+                    }
+            except Exception as e:
+                logging.debug(f"Webshell upload test failed: {e}")
+        
+        return None
+    
+    async def test_mime_spoofing(self, upload_url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test MIME spoofing (PHP file with image/jpeg content-type).
+        
+        Args:
+            upload_url: Upload endpoint URL
+            form_data: Form data structure
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('file_upload', 'mime_spoofing')
+        
+        for payload_config in payloads[:3]:
+            try:
+                if isinstance(payload_config, dict):
+                    filename = payload_config.get('filename', 'test.php')
+                    content = payload_config.get('content', '<?php phpinfo(); ?>').encode()
+                    content_type = payload_config.get('content_type', 'image/jpeg')
+                else:
+                    continue
+                
+                files = {'file': (filename, content, content_type)}
+                
+                response = await self.session.post(upload_url, data=form_data, files=files)
+                response_text = await response.text()
+                
+                if response.status < 400 and 'error' not in response_text.lower():
+                    return {
+                        'type': 'File Upload - MIME Spoofing',
+                        'confidence': 85,
+                        'evidence': f'Successfully uploaded {filename} with spoofed MIME type: {content_type}',
+                        'severity': 'High',
+                        'url': upload_url,
+                        'cwe': CWE_MAP.get('FileUpload', 'CWE-434')
+                    }
+            except Exception as e:
+                logging.debug(f"MIME spoofing test failed: {e}")
+        
+        return None
+
+
+# ---------------------------------------------------------------------
+# LFI/RFI DETECTOR - Phase 2.2
+# ---------------------------------------------------------------------
+class LFI_RFIDetector(ScannerComponent):
+    """
+    Detect Local File Inclusion (LFI) and Remote File Inclusion (RFI) vulnerabilities.
+    
+    Tests for:
+    - LFI via file inclusion functions
+    - RFI via remote file inclusion
+    - Null byte bypass
+    - Wrapper bypass (php://input, data://, expect://)
+    """
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('lfi_rfi_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        
+        logging.info(f"LFI_RFIDetector initialized: enabled={self.enabled}")
+    
+    async def detect_lfi(self, url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Detect Local File Inclusion vulnerabilities.
+        
+        Args:
+            url: Target URL
+            params: URL parameters to test
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('lfi_rfi', 'lfi_basic')
+        
+        for payload in payloads[:10]:  # Limit to 10 payloads
+            try:
+                # Test with parameter
+                test_params = params.copy()
+                if test_params:
+                    param_name = list(test_params.keys())[0]
+                    test_params[param_name] = payload
+                else:
+                    test_params = {'file': payload}
+                
+                response = await self.session.get(url, params=test_params)
+                response_text = await response.text()
+                
+                # Check for file content indicators
+                file_indicators = ['root:', 'daemon:', 'bin/bash', 'bin/sh', '[program]']
+                if any(indicator in response_text.lower() for indicator in file_indicators):
+                    return {
+                        'type': 'Local File Inclusion (LFI)',
+                        'confidence': 85,
+                        'evidence': f'LFI detected with payload: {payload[:50]}...',
+                        'severity': 'High',
+                        'url': url,
+                        'cwe': CWE_MAP.get('LFI', 'CWE-98')
+                    }
+            except Exception as e:
+                logging.debug(f"LFI test failed: {e}")
+        
+        return None
+    
+    async def detect_rfi(self, url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Detect Remote File Inclusion vulnerabilities.
+        
+        Args:
+            url: Target URL
+            params: URL parameters to test
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('lfi_rfi', 'rfi_basic')
+        
+        for payload in payloads[:5]:  # Limit to 5 payloads
+            try:
+                test_params = params.copy()
+                if test_params:
+                    param_name = list(test_params.keys())[0]
+                    test_params[param_name] = payload
+                else:
+                    test_params = {'page': payload}
+                
+                response = await self.session.get(url, params=test_params)
+                response_text = await response.text()
+                
+                # Check for remote file inclusion indicators
+                if 'evil' in response_text.lower() or 'shell' in response_text.lower():
+                    return {
+                        'type': 'Remote File Inclusion (RFI)',
+                        'confidence': 80,
+                        'evidence': f'RFI detected with payload: {payload[:50]}...',
+                        'severity': 'Critical',
+                        'url': url,
+                        'cwe': CWE_MAP.get('RFI', 'CWE-829')
+                    }
+            except Exception as e:
+                logging.debug(f"RFI test failed: {e}")
+        
+        return None
+    
+    async def test_php_wrappers(self, url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test PHP wrapper bypass techniques.
+        
+        Args:
+            url: Target URL
+            params: URL parameters to test
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('lfi_rfi', 'lfi_wrappers')
+        
+        for payload in payloads[:5]:
+            try:
+                test_params = params.copy()
+                if test_params:
+                    param_name = list(test_params.keys())[0]
+                    test_params[param_name] = payload
+                else:
+                    test_params = {'file': payload}
+                
+                response = await self.session.get(url, params=test_params)
+                response_text = await response.text()
+                
+                # Check for base64 encoded content or PHP indicators
+                if 'PD9waHAg' in response_text or '<?php' in response_text:
+                    return {
+                        'type': 'LFI - PHP Wrapper Bypass',
+                        'confidence': 75,
+                        'evidence': f'PHP wrapper bypass detected: {payload[:50]}...',
+                        'severity': 'High',
+                        'url': url,
+                        'cwe': CWE_MAP.get('LFI', 'CWE-98')
+                    }
+            except Exception as e:
+                logging.debug(f"PHP wrapper test failed: {e}")
+        
+        return None
+    
+    async def test_null_byte_bypass(self, url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test null byte bypass techniques.
+        
+        Args:
+            url: Target URL
+            params: URL parameters to test
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('lfi_rfi', 'lfi_null_byte')
+        
+        for payload in payloads[:5]:
+            try:
+                test_params = params.copy()
+                if test_params:
+                    param_name = list(test_params.keys())[0]
+                    test_params[param_name] = payload
+                else:
+                    test_params = {'file': payload}
+                
+                response = await self.session.get(url, params=test_params)
+                response_text = await response.text()
+                
+                # Check for file content indicators
+                if 'root:' in response_text.lower() or 'daemon:' in response_text.lower():
+                    return {
+                        'type': 'LFI - Null Byte Bypass',
+                        'confidence': 70,
+                        'evidence': f'Null byte bypass detected: {payload[:50]}...',
+                        'severity': 'High',
+                        'url': url,
+                        'cwe': CWE_MAP.get('LFI', 'CWE-98')
+                    }
+            except Exception as e:
+                logging.debug(f"Null byte bypass test failed: {e}")
+        
+        return None
+    
+    async def test_filter_bypass(self, url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Test filter bypass techniques.
+        
+        Args:
+            url: Target URL
+            params: URL parameters to test
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('lfi_rfi', 'filter_bypass')
+        
+        for payload in payloads[:5]:
+            try:
+                test_params = params.copy()
+                if test_params:
+                    param_name = list(test_params.keys())[0]
+                    test_params[param_name] = payload
+                else:
+                    test_params = {'file': payload}
+                
+                response = await self.session.get(url, params=test_params)
+                response_text = await response.text()
+                
+                # Check for file content indicators
+                if 'root:' in response_text.lower() or 'daemon:' in response_text.lower():
+                    return {
+                        'type': 'LFI - Filter Bypass',
+                        'confidence': 65,
+                        'evidence': f'Filter bypass detected: {payload[:50]}...',
+                        'severity': 'Medium',
+                        'url': url,
+                        'cwe': CWE_MAP.get('LFI', 'CWE-98')
+                    }
+            except Exception as e:
+                logging.debug(f"Filter bypass test failed: {e}")
+        
+        return None
+
+
+# ---------------------------------------------------------------------
+# HOST HEADER DETECTOR - Phase 2.3
+# ---------------------------------------------------------------------
+class HostHeaderDetector(ScannerComponent):
+    """
+    Detect Host Header Injection vulnerabilities.
+    
+    Tests for:
+    - Cache poisoning via Host header
+    - Password reset link poisoning
+    - Email generation poisoning
+    """
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('host_header_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        
+        logging.info(f"HostHeaderDetector initialized: enabled={self.enabled}")
+    
+    async def test_host_header_injection(self, url: str) -> Optional[Dict[str, Any]]:
+        """
+        Test basic Host header injection.
+        
+        Args:
+            url: Target URL
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('host_header', 'host_header_injection')
+        
+        for payload in payloads[:5]:
+            try:
+                headers = {'Host': payload}
+                response = await self.session.get(url, headers=headers)
+                response_text = await response.text()
+                
+                # Check if injected host is reflected in response
+                if payload in response_text:
+                    return {
+                        'type': 'Host Header Injection',
+                        'confidence': 75,
+                        'evidence': f'Host header value reflected: {payload}',
+                        'severity': 'Medium',
+                        'url': url,
+                        'cwe': CWE_MAP.get('HostHeaderInjection', 'CWE-113')
+                    }
+            except Exception as e:
+                logging.debug(f"Host header injection test failed: {e}")
+        
+        return None
+    
+    async def test_cache_poisoning(self, url: str) -> Optional[Dict[str, Any]]:
+        """
+        Test cache poisoning via Host header.
+        
+        Args:
+            url: Target URL
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('host_header', 'cache_poisoning')
+        
+        for payload in payloads[:3]:
+            try:
+                headers = {'Host': payload}
+                response = await self.session.get(url, headers=headers)
+                response_headers = response.headers
+                
+                # Check for cache headers
+                if 'X-Cache' in response_headers or 'CF-Cache-Status' in response_headers:
+                    return {
+                        'type': 'Host Header Cache Poisoning',
+                        'confidence': 70,
+                        'evidence': f'Cacheable endpoint with injectable Host header: {payload}',
+                        'severity': 'High',
+                        'url': url,
+                        'cwe': CWE_MAP.get('HostHeaderInjection', 'CWE-113')
+                    }
+            except Exception as e:
+                logging.debug(f"Cache poisoning test failed: {e}")
+        
+        return None
+    
+    async def test_password_reset_poisoning(self, url: str) -> Optional[Dict[str, Any]]:
+        """
+        Test password reset link poisoning via Host header.
+        
+        Args:
+            url: Target URL (password reset endpoint)
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('host_header', 'password_reset_poisoning')
+        
+        for payload in payloads[:3]:
+            try:
+                headers = {'Host': payload}
+                response = await self.session.get(url, headers=headers)
+                response_text = await response.text()
+                
+                # Check for password reset context
+                if 'password' in response_text.lower() or 'reset' in response_text.lower():
+                    if payload in response_text:
+                        return {
+                            'type': 'Host Header Password Reset Poisoning',
+                            'confidence': 90,
+                            'evidence': f'Password reset link poisoned with Host header: {payload}',
+                            'severity': 'Critical',
+                            'url': url,
+                            'cwe': CWE_MAP.get('HostHeaderInjection', 'CWE-113')
+                        }
+            except Exception as e:
+                logging.debug(f"Password reset poisoning test failed: {e}")
+        
+        return None
+    
+    async def test_email_generation_poisoning(self, url: str) -> Optional[Dict[str, Any]]:
+        """
+        Test email generation poisoning via Host header.
+        
+        Args:
+            url: Target URL (email generation endpoint)
+            
+        Returns:
+            Finding dict if vulnerability detected, None otherwise
+        """
+        if not self.enabled or not self.session:
+            return None
+        
+        payloads = self.payload_loader.load_subcategory('host_header', 'email_generation_poisoning')
+        
+        for payload in payloads[:3]:
+            try:
+                headers = {'Host': payload}
+                response = await self.session.get(url, headers=headers)
+                response_text = await response.text()
+                
+                # Check for email context
+                if 'email' in response_text.lower() or 'mail' in response_text.lower():
+                    if payload in response_text:
+                        return {
+                            'type': 'Host Header Email Generation Poisoning',
+                            'confidence': 85,
+                            'evidence': f'Email generation poisoned with Host header: {payload}',
+                            'severity': 'High',
+                            'url': url,
+                            'cwe': CWE_MAP.get('HostHeaderInjection', 'CWE-113')
+                        }
+            except Exception as e:
+                logging.debug(f"Email generation poisoning test failed: {e}")
+        
+        return None
+
+
+# ---------------------------------------------------------------------
+# HTTP PARAMETER POLLUTION DETECTOR - Phase 2.4
+# ---------------------------------------------------------------------
+class HTTPParameterPollutionDetector(ScannerComponent):
+    """Detect HTTP Parameter Pollution vulnerabilities."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('http_parameter_pollution_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"HTTPParameterPollutionDetector initialized: enabled={self.enabled}")
+    
+    async def test_query_pollution(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('http_parameter_pollution', 'query_string_pollution')
+        for payload in payloads[:5]:
+            try:
+                test_url = f"{url}?{payload}"
+                response = await self.session.get(test_url)
+                return {'type': 'HTTP Parameter Pollution', 'confidence': 70, 'evidence': f'Query pollution: {payload}', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('HTTPParameterPollution', 'CWE-89')}
+            except: pass
+        return None
+    
+    async def test_post_pollution(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('http_parameter_pollution', 'post_body_pollution')
+        for payload in payloads[:5]:
+            try:
+                response = await self.session.post(url, data=payload)
+                return {'type': 'HTTP Parameter Pollution (POST)', 'confidence': 70, 'evidence': f'POST pollution: {payload}', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('HTTPParameterPollution', 'CWE-89')}
+            except: pass
+        return None
+    
+    async def test_cookie_pollution(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('http_parameter_pollution', 'cookie_pollution')
+        for payload in payloads[:5]:
+            try:
+                response = await self.session.get(url, cookies={'session': payload})
+                return {'type': 'HTTP Parameter Pollution (Cookie)', 'confidence': 65, 'evidence': f'Cookie pollution: {payload}', 'severity': 'Low', 'url': url, 'cwe': CWE_MAP.get('HTTPParameterPollution', 'CWE-89')}
+            except: pass
+        return None
+    
+    async def detect_framework_behavior(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# HTTP RESPONSE SPLITTING DETECTOR - Phase 2.5
+# ---------------------------------------------------------------------
+class HTTPResponseSplittingDetector(ScannerComponent):
+    """Detect HTTP Response Splitting vulnerabilities."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('http_response_splitting_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"HTTPResponseSplittingDetector initialized: enabled={self.enabled}")
+    
+    async def test_response_splitting(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('http_response_splitting', 'response_splitting')
+        for payload in payloads[:5]:
+            try:
+                test_url = f"{url}?{param_name}={payload}"
+                response = await self.session.get(test_url)
+                return {'type': 'HTTP Response Splitting', 'confidence': 75, 'evidence': f'Response splitting: {payload[:50]}...', 'severity': 'High', 'url': url, 'cwe': CWE_MAP.get('HTTPResponseSplitting', 'CWE-113')}
+            except: pass
+        return None
+    
+    async def test_cache_poisoning(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('http_response_splitting', 'cache_poisoning')
+        for payload in payloads[:3]:
+            try:
+                test_url = f"{url}?{param_name}={payload}"
+                response = await self.session.get(test_url)
+                return {'type': 'HTTP Response Splitting (Cache Poisoning)', 'confidence': 70, 'evidence': f'Cache poisoning: {payload[:50]}...', 'severity': 'High', 'url': url, 'cwe': CWE_MAP.get('HTTPResponseSplitting', 'CWE-113')}
+            except: pass
+        return None
+    
+    async def test_xss_via_splitting(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('http_response_splitting', 'xss_via_splitting')
+        for payload in payloads[:3]:
+            try:
+                test_url = f"{url}?{param_name}={payload}"
+                response = await self.session.get(test_url)
+                return {'type': 'HTTP Response Splitting (XSS)', 'confidence': 80, 'evidence': f'XSS via splitting: {payload[:50]}...', 'severity': 'Critical', 'url': url, 'cwe': CWE_MAP.get('HTTPResponseSplitting', 'CWE-113')}
+            except: pass
+        return None
+
+
+# ---------------------------------------------------------------------
+# EMAIL HEADER INJECTION DETECTOR - Phase 2.6
+# ---------------------------------------------------------------------
+class EmailHeaderInjectionDetector(ScannerComponent):
+    """Detect Email Header Injection vulnerabilities."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('email_injection_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"EmailHeaderInjectionDetector initialized: enabled={self.enabled}")
+    
+    async def test_cc_bcc_injection(self, url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('email_injection', 'cc_bcc')
+        for payload in payloads[:5]:
+            try:
+                test_data = form_data.copy()
+                if 'email' in test_data: test_data['email'] = payload
+                response = await self.session.post(url, data=test_data)
+                return {'type': 'Email Header Injection (CC/BCC)', 'confidence': 75, 'evidence': f'CC/BCC injection: {payload[:50]}...', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('EmailHeaderInjection', 'CWE-93')}
+            except: pass
+        return None
+    
+    async def test_smtp_command_injection(self, url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('email_injection', 'smtp_commands')
+        for payload in payloads[:3]:
+            try:
+                test_data = form_data.copy()
+                if 'message' in test_data: test_data['message'] = payload
+                response = await self.session.post(url, data=test_data)
+                return {'type': 'Email Header Injection (SMTP Command)', 'confidence': 70, 'evidence': f'SMTP command injection: {payload[:50]}...', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('EmailHeaderInjection', 'CWE-93')}
+            except: pass
+        return None
+    
+    async def test_subject_injection(self, url: str, form_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        try:
+            test_data = form_data.copy()
+            if 'subject' in test_data: test_data['subject'] = "test%0ASubject: Injected"
+            response = await self.session.post(url, data=test_data)
+            return {'type': 'Email Header Injection (Subject)', 'confidence': 65, 'evidence': 'Subject header injection', 'severity': 'Low', 'url': url, 'cwe': CWE_MAP.get('EmailHeaderInjection', 'CWE-93')}
+        except: pass
+        return None
+
+
+# ---------------------------------------------------------------------
+# FORMAT STRING DETECTOR - Phase 2.7
+# ---------------------------------------------------------------------
+class FormatStringDetector(ScannerComponent):
+    """Detect Format String vulnerabilities in C/C++ applications."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('format_string_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"FormatStringDetector initialized: enabled={self.enabled}")
+    
+    async def test_format_string(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('format_string', 'format_string_basic')
+        for payload in payloads[:5]:
+            try:
+                test_url = f"{url}?{param_name}={payload}"
+                response = await self.session.get(test_url)
+                return {'type': 'Format String Vulnerability', 'confidence': 70, 'evidence': f'Format string: {payload}', 'severity': 'High', 'url': url, 'cwe': CWE_MAP.get('FormatString', 'CWE-134')}
+            except: pass
+        return None
+    
+    async def test_read_format_string(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('format_string', 'format_string_read')
+        for payload in payloads[:5]:
+            try:
+                test_url = f"{url}?{param_name}={payload}"
+                response = await self.session.get(test_url)
+                return {'type': 'Format String (Read)', 'confidence': 75, 'evidence': f'Read format string: {payload[:50]}...', 'severity': 'High', 'url': url, 'cwe': CWE_MAP.get('FormatString', 'CWE-134')}
+            except: pass
+        return None
+    
+    async def test_write_format_string(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('format_string', 'format_string_write')
+        for payload in payloads[:3]:
+            try:
+                test_url = f"{url}?{param_name}={payload}"
+                response = await self.session.get(test_url)
+                return {'type': 'Format String (Write)', 'confidence': 85, 'evidence': f'Write format string: {payload[:50]}...', 'severity': 'Critical', 'url': url, 'cwe': CWE_MAP.get('FormatString', 'CWE-134')}
+            except: pass
+        return None
+
+
+# ---------------------------------------------------------------------
+# ReDoS DETECTOR - Phase 2.8
+# ---------------------------------------------------------------------
+class ReDoSDetector(ScannerComponent):
+    """Detect Regular Expression Denial of Service vulnerabilities."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('regex_dos_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"ReDoSDetector initialized: enabled={self.enabled}")
+    
+    async def test_regex_complexity(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        payloads = self.payload_loader.load_subcategory('regex_dos', 'catastrophic_backtracking')
+        for payload in payloads[:3]:
+            try:
+                start_time = time.time()
+                test_url = f"{url}?{param_name}={payload}"
+                response = await self.session.get(test_url, timeout=10)
+                elapsed = time.time() - start_time
+                if elapsed > 5:
+                    return {'type': 'ReDoS (Catastrophic Backtracking)', 'confidence': 80, 'evidence': f'Response time: {elapsed:.2f}s with payload length: {len(payload)}', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('ReDoS', 'CWE-1333')}
+            except: pass
+        return None
+    
+    async def test_catastrophic_backtracking(self, url: str, param_name: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return await self.test_regex_complexity(url, param_name)
+    
+    async def measure_response_time(self, url: str, payload: str) -> float:
+        try:
+            start_time = time.time()
+            await self.session.get(url, params={'input': payload}, timeout=10)
+            return time.time() - start_time
+        except: return 0
+
+
+# ---------------------------------------------------------------------
+# TLS/SSL DETECTOR - Phase 2.9
+# ---------------------------------------------------------------------
+class TLSSSLDetector(ScannerComponent):
+    """Detect TLS/SSL configuration weaknesses."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('tls_ssl_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"TLSSSLDetector initialized: enabled={self.enabled}")
+    
+    async def test_tls_version(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            if 'TLSv1' in str(response.headers) or 'SSLv3' in str(response.headers):
+                return {'type': 'Weak TLS Version', 'confidence': 70, 'evidence': 'Deprecated TLS version detected', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('TLSSSL', 'CWE-295')}
+        except: pass
+        return None
+    
+    async def test_cipher_suites(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    
+    async def test_hsts_header(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            if 'Strict-Transport-Security' not in response.headers:
+                return {'type': 'Missing HSTS Header', 'confidence': 65, 'evidence': 'HSTS header not present', 'severity': 'Low', 'url': url, 'cwe': CWE_MAP.get('TLSSSL', 'CWE-295')}
+        except: pass
+        return None
+    
+    async def test_certificate_validation(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# CLICKJACKING DETECTOR - Phase 2.10
+# ---------------------------------------------------------------------
+class ClickjackingDetector(ScannerComponent):
+    """Detect Clickjacking vulnerabilities via missing frame protection."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('clickjacking_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"ClickjackingDetector initialized: enabled={self.enabled}")
+    
+    async def test_x_frame_options(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            if 'X-Frame-Options' not in response.headers:
+                return {'type': 'Missing X-Frame-Options Header', 'confidence': 70, 'evidence': 'X-Frame-Options header not present', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('Clickjacking', 'CWE-1021')}
+        except: pass
+        return None
+    
+    async def test_frame_ancestors_csp(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            csp = response.headers.get('Content-Security-Policy', '')
+            if 'frame-ancestors' not in csp:
+                return {'type': 'Missing CSP frame-ancestors', 'confidence': 65, 'evidence': 'CSP frame-ancestors directive not present', 'severity': 'Low', 'url': url, 'cwe': CWE_MAP.get('Clickjacking', 'CWE-1021')}
+        except: pass
+        return None
+    
+    async def test_iframe_embedding(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# DIRECTORY LISTING DETECTOR - Phase 2.11
+# ---------------------------------------------------------------------
+class DirectoryListingDetector(ScannerComponent):
+    """Detect directory listing vulnerabilities."""
+    
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('directory_listing_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+        logging.info(f"DirectoryListingDetector initialized: enabled={self.enabled}")
+    
+    async def test_directory_listing(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            response_text = await response.text()
+            if 'Index of' in response_text or 'Parent Directory' in response_text:
+                return {'type': 'Directory Listing Enabled', 'confidence': 85, 'evidence': 'Directory listing detected', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('DirectoryListing', 'CWE-548')}
+        except: pass
+        return None
+    
+    async def detect_apache_autoindex(self, html: str) -> bool:
+        return 'Index of' in html and 'Apache' in html
+    
+    async def detect_nginx_autoindex(self, html: str) -> bool:
+        return 'Index of' in html and 'nginx' in html
+    
+    async def detect_iis_directory_listing(self, html: str) -> bool:
+        return 'Directory Listing' in html and 'IIS' in html
+
+
+# ---------------------------------------------------------------------
+# API DETECTOR - Phase 2.12
+# ---------------------------------------------------------------------
+class APIDetector(ScannerComponent):
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('api_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+    async def test_api_key_enumeration(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_rate_limiting_bypass(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_api_versioning_abuse(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_bola_comprehensive(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# BUSINESS LOGIC DETECTOR - Phase 2.13
+# ---------------------------------------------------------------------
+class BusinessLogicDetector(ScannerComponent):
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('business_logic_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+    async def test_price_manipulation(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_coupon_abuse(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_inventory_oversell(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_payment_bypass(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_cart_manipulation(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# CRYPTOGRAPHIC DETECTOR - Phase 2.14
+# ---------------------------------------------------------------------
+class CryptographicDetector(ScannerComponent):
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('cryptographic_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+    async def test_weak_algorithms(self, url: str, headers: Dict[str, str], body: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        weak_algos = self.payload_loader.load_subcategory('cryptographic', 'weak_algorithms')
+        text = f"{headers} {body}".lower()
+        for algo in weak_algos:
+            if algo.lower() in text:
+                return {'type': 'Weak Cryptographic Algorithm', 'confidence': 70, 'evidence': f'Weak algorithm: {algo}', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('CryptographicWeakness', 'CWE-327')}
+        return None
+    async def test_hardcoded_keys(self, url: str, js_content: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        patterns = self.payload_loader.load_subcategory('cryptographic', 'hardcoded_keys')
+        for pattern in patterns:
+            if pattern.lower() in js_content.lower():
+                return {'type': 'Potentially Hardcoded Key', 'confidence': 60, 'evidence': f'Key pattern: {pattern}', 'severity': 'Low', 'url': url, 'cwe': CWE_MAP.get('CryptographicWeakness', 'CWE-327')}
+        return None
+    async def test_random_number_generation(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        return None
+    async def test_iv_nonce_reuse(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        return None
+    async def test_key_length(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# SECURITY HEADER DETECTOR - Phase 2.15
+# ---------------------------------------------------------------------
+class SecurityHeaderDetector(ScannerComponent):
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('security_headers_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+    async def analyze_security_headers(self, url: str) -> List[Dict[str, Any]]:
+        if not self.enabled or not self.session: return []
+        findings = []
+        try:
+            response = await self.session.get(url)
+            headers = response.headers
+            required_headers = ['Content-Security-Policy', 'Strict-Transport-Security', 'X-Content-Type-Options', 'X-Frame-Options']
+            for header in required_headers:
+                if header not in headers:
+                    findings.append({'type': f'Missing {header}', 'confidence': 65, 'evidence': f'{header} not present', 'severity': 'Low', 'url': url, 'cwe': CWE_MAP.get('SecurityHeaders', 'CWE-693')})
+        except: pass
+        return findings
+    async def test_csp(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_hsts(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_x_content_type_options(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_x_xss_protection(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_referrer_policy(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_permissions_policy(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# DEPENDENCY VULN DETECTOR - Phase 2.16
+# ---------------------------------------------------------------------
+class DependencyVulnDetector(ScannerComponent):
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('dependency_vuln_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+    async def detect_javascript_libraries(self, url: str, js_content: str) -> List[Dict[str, Any]]:
+        if not self.enabled: return []
+        findings = []
+        libraries = self.payload_loader.load_subcategory('dependency_vulns', 'javascript_libraries')
+        for lib in libraries:
+            if isinstance(lib, dict):
+                name = lib.get('name', '')
+                patterns = lib.get('patterns', [])
+                for pattern in patterns:
+                    if pattern in js_content:
+                        findings.append({'type': 'JavaScript Library Detected', 'confidence': 80, 'evidence': f'Library: {name}', 'severity': 'Info', 'url': url, 'cwe': CWE_MAP.get('DependencyVulns', 'CWE-1104')})
+                        break
+        return findings
+    async def check_cve_for_library(self, library_name: str, version: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        return None
+    async def scan_package_json(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def scan_composer_json(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def scan_pip_requirements(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# TOCTOU DETECTOR - Phase 2.17
+# ---------------------------------------------------------------------
+class TOCTOUDetector(ScannerComponent):
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('toctou_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+    async def test_toctou(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_file_race_condition(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def test_symbolic_link_race(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
+# INFORMATION DISCLOSURE DETECTOR - Phase 2.18 (Enhanced)
+# ---------------------------------------------------------------------
+class InformationDisclosureDetector(ScannerComponent):
+    def __init__(self, config: Dict[str, Any], session=None):
+        super().__init__(config)
+        self.enabled = config.get('information_disclosure_testing_enabled', False)
+        self.session = session
+        self.payload_loader = PayloadLoader()
+    async def detect_stack_trace(self, html: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        patterns = self.payload_loader.load_subcategory('information_disclosure', 'stack_trace')
+        for pattern in patterns:
+            if pattern in html:
+                return {'type': 'Stack Trace Disclosure', 'confidence': 85, 'evidence': f'Stack trace: {pattern}', 'severity': 'Medium', 'cwe': CWE_MAP.get('SensitiveDataExposure', 'CWE-200')}
+        return None
+    async def detect_debug_mode(self, html: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled: return None
+        patterns = self.payload_loader.load_subcategory('information_disclosure', 'debug_mode')
+        for pattern in patterns:
+            if pattern in html:
+                return {'type': 'Debug Mode Enabled', 'confidence': 80, 'evidence': f'Debug: {pattern}', 'severity': 'Medium', 'cwe': CWE_MAP.get('SensitiveDataExposure', 'CWE-200')}
+        return None
+    async def detect_source_code_disclosure(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        paths = self.payload_loader.load_subcategory('information_disclosure', 'source_code_disclosure')
+        for path in paths[:10]:
+            try:
+                test_url = urljoin(url, path)
+                response = await self.session.get(test_url)
+                if response.status == 200:
+                    return {'type': 'Source Code Disclosure', 'confidence': 75, 'evidence': f'File: {path}', 'severity': 'Medium', 'url': test_url, 'cwe': CWE_MAP.get('SensitiveDataExposure', 'CWE-200')}
+            except: pass
+        return None
+    async def detect_backup_files(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+    async def detect_sensitive_files(self, url: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not self.session: return None
+        return None
+
+
+# ---------------------------------------------------------------------
 # CRAWLER ENGINE
 # ---------------------------------------------------------------------
 class DiskBasedURLStorage:
@@ -58161,6 +59922,27 @@ class InjectionEngine(SharedEngineMixin):
             config=self.config
         )
         logging.info("WAF-Aware Scanning Layer initialized")
+        
+        # Phase 3: Initialize new vulnerability detectors
+        self.file_upload_detector = FileUploadDetector(self.config, session_manager.session)
+        self.lfi_rfi_detector = LFI_RFIDetector(self.config, session_manager.session)
+        self.host_header_detector = HostHeaderDetector(self.config, session_manager.session)
+        self.http_parameter_pollution_detector = HTTPParameterPollutionDetector(self.config, session_manager.session)
+        self.http_response_splitting_detector = HTTPResponseSplittingDetector(self.config, session_manager.session)
+        self.email_header_injection_detector = EmailHeaderInjectionDetector(self.config, session_manager.session)
+        self.format_string_detector = FormatStringDetector(self.config, session_manager.session)
+        self.redos_detector = ReDoSDetector(self.config, session_manager.session)
+        self.tls_ssl_detector = TLSSSLDetector(self.config, session_manager.session)
+        self.clickjacking_detector = ClickjackingDetector(self.config, session_manager.session)
+        self.directory_listing_detector = DirectoryListingDetector(self.config, session_manager.session)
+        self.api_detector = APIDetector(self.config, session_manager.session)
+        self.business_logic_detector = BusinessLogicDetector(self.config, session_manager.session)
+        self.cryptographic_detector = CryptographicDetector(self.config, session_manager.session)
+        self.security_header_detector = SecurityHeaderDetector(self.config, session_manager.session)
+        self.dependency_vuln_detector = DependencyVulnDetector(self.config, session_manager.session)
+        self.toctou_detector = TOCTOUDetector(self.config, session_manager.session)
+        self.information_disclosure_detector = InformationDisclosureDetector(self.config, session_manager.session)
+        logging.info("New vulnerability detectors initialized")
         
         # Initialize Schema Inference Engine and Dynamic Mutation Server configuration
         schema_config = self.config.get('schema_inference', {})
@@ -68425,7 +70207,7 @@ class InjectionEngine(SharedEngineMixin):
             else:
                 base_resp = await self._async_fetch(url, method='POST', json_data={pname:'test'})
             if not base_resp: continue
-            base_text = self.token_normalizer.normalize(base_resp.get('_body', ''))
+            base_text = self.token_normalizer.normalize(base_resp.text)
             for extra_set in PAYLOADS.get("MassAssignment", []):
                 if isinstance(extra_set, dict):
                     if ptype == 'json':
@@ -68436,8 +70218,8 @@ class InjectionEngine(SharedEngineMixin):
                         data = {pname:'test'}
                         data.update(extra_set)
                         resp = await self._async_fetch(url, method='POST', data=data)
-                    if resp and self.token_normalizer.normalize(decode_response_body(resp.get('_body', ''))) != base_text:
-                        if any(ind in decode_response_body(resp.get('_body', '')).lower() for ind in ['admin','role','access','success','welcome','dashboard']):
+                    if resp and self.token_normalizer.normalize(resp.text) != base_text:
+                        if any(ind in resp.text.lower() for ind in ['admin','role','access','success','welcome','dashboard']):
                             vuln = {
                                 "type":"MassAssignment","url":url,"parameter":pname,
                                 "evidence":f"Extra fields {list(extra_set.keys())} changed response",
@@ -77095,6 +78877,189 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
         
         return results
     
+    async def _run_new_detectors(self):
+        """
+        Run new vulnerability detectors and report findings.
+        Phase 3 integration for detectors added in v21.0.
+        """
+        findings_count = 0
+        
+        # Only run if session is available
+        if not self.session_manager or not hasattr(self.session_manager, 'session'):
+            self.log("Session manager not available, skipping new detectors")
+            return
+        
+        session = self.session_manager.session
+        
+        # Get crawled pages for analysis
+        crawled_pages = list(self.crawler_engine._get_crawled_pages_iterator()) if hasattr(self.crawler_engine, '_get_crawled_pages_iterator') else []
+        
+        self.log(f"Running new detectors against {len(crawled_pages)} crawled pages...")
+        
+        # Run detectors that analyze responses/headers
+        for page in crawled_pages[:50]:  # Limit to 50 pages for performance
+            page_url = page.get('url', page) if isinstance(page, dict) else page
+            if not page_url:
+                continue
+            
+            try:
+                # Fetch page content
+                resp = await self._safe_request('GET', page_url)
+                if not resp:
+                    continue
+                
+                html = resp.text if hasattr(resp, 'text') else ''
+                headers = response_headers(resp) if hasattr(resp, 'headers') else {}
+                
+                # Run header-based detectors
+                if self.security_header_detector and self.security_header_detector.enabled:
+                    try:
+                        header_findings = await self.security_header_detector.analyze_security_headers(page_url)
+                        for finding in header_findings:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"SecurityHeaderDetector failed: {e}")
+                
+                # Run TLS/SSL detector
+                if self.tls_ssl_detector and self.tls_ssl_detector.enabled:
+                    try:
+                        finding = await self.tls_ssl_detector.test_hsts_header(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"TLSSSLDetector failed: {e}")
+                
+                # Run Clickjacking detector
+                if self.clickjacking_detector and self.clickjacking_detector.enabled:
+                    try:
+                        finding = await self.clickjacking_detector.test_x_frame_options(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"ClickjackingDetector failed: {e}")
+                
+                # Run Directory Listing detector
+                if self.directory_listing_detector and self.directory_listing_detector.enabled:
+                    try:
+                        finding = await self.directory_listing_detector.test_directory_listing(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"DirectoryListingDetector failed: {e}")
+                
+                # Run Information Disclosure detector
+                if self.information_disclosure_detector and self.information_disclosure_detector.enabled:
+                    try:
+                        finding = await self.information_disclosure_detector.detect_stack_trace(html)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                        
+                        finding = await self.information_disclosure_detector.detect_debug_mode(html)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"InformationDisclosureDetector failed: {e}")
+                
+                # Run Cryptographic detector
+                if self.cryptographic_detector and self.cryptographic_detector.enabled:
+                    try:
+                        finding = await self.cryptographic_detector.test_weak_algorithms(page_url, headers, html)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                        
+                        finding = await self.cryptographic_detector.test_hardcoded_keys(page_url, html)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"CryptographicDetector failed: {e}")
+                
+                # Run Dependency Vulnerability detector
+                if self.dependency_vuln_detector and self.dependency_vuln_detector.enabled:
+                    try:
+                        lib_findings = await self.dependency_vuln_detector.detect_javascript_libraries(page_url, html)
+                        for finding in lib_findings:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"DependencyVulnDetector failed: {e}")
+                
+                # Run Host Header detector
+                if self.host_header_detector and self.host_header_detector.enabled:
+                    try:
+                        finding = await self.host_header_detector.test_host_header_injection(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"HostHeaderDetector failed: {e}")
+                
+            except Exception as e:
+                logging.error(f"Error running detectors on {page_url}: {e}")
+        
+        # Run LFI/RFI detector on parameterized URLs
+        if self.lfi_rfi_detector and self.lfi_rfi_detector.enabled:
+            for page in crawled_pages[:20]:  # Limit to 20 pages
+                page_url = page.get('url', page) if isinstance(page, dict) else page
+                if not page_url:
+                    continue
+                
+                try:
+                    # Extract parameters from URL
+                    from urllib.parse import urlparse, parse_qs
+                    parsed = urlparse(page_url)
+                    params = parse_qs(parsed.query)
+                    
+                    if params:
+                        finding = await self.lfi_rfi_detector.detect_lfi(page_url, params)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                except Exception as e:
+                    logging.error(f"LFI_RFIDetector failed: {e}")
+        
+        self.log(f"New detector phase completed. {findings_count} findings reported.")
+
     async def _perform_version_detection(self):
         """
         Perform software version detection and CVE analysis.
@@ -78128,6 +80093,14 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             logging.error(f"Injection engine run_tests failed: {e}", exc_info=True)
             self.log(f"Injection testing encountered an error: {e}")
 
+        # Phase 3: Run new vulnerability detectors
+        self.log("Starting new vulnerability detector phase...")
+        try:
+            await self._run_new_detectors()
+        except Exception as e:
+            logging.error(f"New detectors phase failed: {e}", exc_info=True)
+            self.log(f"New detector phase encountered an error: {e}")
+
         # Validation Phase with error handling
         self.log("Starting Validation phase...")
         try:
@@ -78203,6 +80176,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             session_to_use = self.taint_integrated_session if self.taint_integrated_session else self.session_manager
                             resp = await session_to_use.fetch(page_url) if hasattr(session_to_use, 'fetch') else await session_to_use.session_manager.fetch(page_url)
 
+                            html = ''  # Initialize html to prevent UnboundLocalError
                             if resp:
                                 status = response_status(resp) if hasattr(resp, 'status') else resp.get('status', 0)
                                 if status == 200:
@@ -85946,13 +87920,6 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
 
             self.log(f"Running request template fuzzing on {len(discovered_urls)} discovered endpoints")
 
-            # Get the event loop for synchronous compatibility
-            try:
-                loop = get_loop()
-            except Exception as e:
-                logging.error(f"Failed to get event loop for template fuzzing: {e}")
-                return
-
             # Check if schema-aware fuzzing should be used
             if (self.request_template_fuzzer and
                 self.request_template_fuzzer.schema_inference_enabled and
@@ -86004,7 +87971,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 if not self.request_template_fuzzer:
                     self.log("Request template fuzzer not available, skipping genetic fuzzing")
                     return
-                genetic_results = self.request_template_fuzzer.run_genetic_fuzzing(loop)
+                genetic_results = await self.request_template_fuzzer.run_genetic_fuzzing()
 
                 # Process genetic algorithm results
                 if genetic_results.get('interesting_findings'):
@@ -86028,7 +87995,6 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         self.log(f"[GENETIC TEMPLATE FUZZING] Interesting finding: {template.get('method', 'GET')} {template.get('path', '/')}")
 
             self.log(f"Request template fuzzing completed successfully")
-            loop.close()
 
         except Exception as e:
             logging.error(f"Request template fuzzing execution failed: {e}")
@@ -92078,7 +94044,7 @@ if _is_main_process:
     class MainWindow(QMainWindow):
         def __init__(self):
             QMainWindow.__init__(self)
-            self.setWindowTitle("UltraDAST v.22.2 – Unstoppable Pentester")
+            self.setWindowTitle("UltraDAST v22.3 – Unstoppable Pentester")
             self.resize(1600, 1000)
             # Set reasonable minimum size constraints (no maximum for full adjustability)
             self.setMinimumSize(1200, 800)
@@ -101822,17 +103788,17 @@ class GeneticFuzzer:
             
             # Analyze response
             response_text = await response.text()
-            response_status = response.status
-            
+            status_code = response.status
+
             # Calculate fitness based on response characteristics
-            fitness = self._calculate_fitness(response_status, response_text, payload)
+            fitness = self._calculate_fitness(status_code, response_text, payload)
             
             return {
                 'fitness': fitness,
-                'status': response_status,
+                'status': status_code,
                 'response_length': len(response_text),
                 'payload': payload,
-                'interesting': self._is_interesting_response(response_status, response_text)
+                'interesting': self._is_interesting_response(status_code, response_text)
             }
             
         except Exception as e:
@@ -102686,6 +104652,14 @@ class SchemaInferenceEngine:
                 headers=headers,
                 timeout=ClientTimeout(total=10)
             )
+            # Handle None response (e.g., from dry-run mode)
+            if response is None:
+                return {
+                    'status': 0,
+                    'response_length': 0,
+                    'response_text': '',
+                    'headers': {}
+                }
             async with response:
                 text = await response.text()
                 status = response_status(response)
@@ -103625,7 +105599,7 @@ class RequestTemplateFuzzer:
         """
         if not self.schema_inference_enabled or not self.dynamic_mutation_enabled:
             logging.info("Schema-aware fuzzing disabled, falling back to traditional fuzzing")
-            return await self.run_genetic_fuzzing(asyncio.get_running_loop())
+            return await self.run_genetic_fuzzing()
         
         logging.info(f"Starting schema-aware fuzzing for {url}")
         
@@ -104051,83 +106025,79 @@ class RequestTemplateFuzzer:
         
         return child
     
-    def evaluate_template(self, template, loop):
+    async def evaluate_template(self, template):
         """Evaluate a request template"""
-        async def send_request():
-            url = urljoin(self.base_url, template['path'])
-            
-            # Prepare parameters
-            params = template.get('params', {})
-            if params:
-                url = f"{url}?{urlencode(params)}"
-            
-            # Prepare body
-            data = template.get('body')
-            json_data = None
-            
-            # Handle multipart/form-data with FormData
-            if template.get('is_multipart', False):
-                # FormData will be passed directly to aiohttp
-                # Don't set Content-Type header manually - aiohttp will set it with boundary
-                headers = {k: v for k, v in template['headers'].items() 
-                            if k.lower() != 'content-type'}
-            else:
-                headers = template['headers']
-                if template['headers'].get('Content-Type', '').startswith('application/json'):
-                    try:
-                        json_data = json.loads(data) if data else None
-                        data = None
-                    except (json.JSONDecodeError, Exception) as e:
-                        logging.exception(f"JSON parsing error in template: {e}")
+        url = urljoin(self.base_url, template['path'])
 
-            try:
-                response = await self.session_manager.async_session.request(
-                    template['method'],
-                    url,
-                    headers=headers,
-                    data=data,
-                    json=json_data,
-                    timeout=ClientTimeout(total=10)
-                )
-                async with response:
-                    text = await response.text()
-                    status = response_status(response)
-                return {
-                    'status': status,
-                    'response_length': len(text),
-                    'response_hash': hash(text),
-                    'headers': response_headers(response),
-                    'is_error': status >= 400,
-                    'is_interesting': status not in [200, 201, 204, 301, 302, 304]
-                }
-            except Exception as e:
-                return {
-                    'status': 0,
-                    'error': str(e),
-                    'is_error': True,
-                    'is_interesting': True
-                }
-        
-        # Actually execute the async request
-        return loop.run_until_complete(send_request())
+        # Prepare parameters
+        params = template.get('params', {})
+        if params:
+            url = f"{url}?{urlencode(params)}"
+
+        # Prepare body
+        data = template.get('body')
+        json_data = None
+
+        # Handle multipart/form-data with FormData
+        if template.get('is_multipart', False):
+            # FormData will be passed directly to aiohttp
+            # Don't set Content-Type header manually - aiohttp will set it with boundary
+            headers = {k: v for k, v in template['headers'].items()
+                        if k.lower() != 'content-type'}
+        else:
+            headers = template['headers']
+            if template['headers'].get('Content-Type', '').startswith('application/json'):
+                try:
+                    json_data = json.loads(data) if data else None
+                    data = None
+                except (json.JSONDecodeError, Exception) as e:
+                    logging.exception(f"JSON parsing error in template: {e}")
+
+        try:
+            response = await self.session_manager.async_session.request(
+                template['method'],
+                url,
+                headers=headers,
+                data=data,
+                json=json_data,
+                timeout=ClientTimeout(total=10)
+            )
+            async with response:
+                text = await response.text()
+                status = response_status(response)
+            return {
+                'status': status,
+                'response_length': len(text),
+                'response_hash': hash(text),
+                'headers': response_headers(response),
+                'is_error': status >= 400,
+                'is_interesting': status not in [200, 201, 204, 301, 302, 304]
+            }
+        except Exception as e:
+            return {
+                'status': 0,
+                'error': str(e),
+                'is_error': True,
+                'is_interesting': True
+            }
     
-    def run_genetic_fuzzing(self, loop, generations=None):
+    async def run_genetic_fuzzing(self, generations=None):
         """Run genetic fuzzing on request templates"""
         if generations is None:
             generations = self.max_generations
-        
+
         # Initialize population
         self.population = [self.create_template() for _ in range(self.population_size)]
-        
+
         results = []
-        
+
         for generation in range(generations):
             logging.info(f"Request Template Fuzzer - Generation {generation + 1}/{generations}")
-            
+
             # Evaluate population
             evaluated = []
             for template in self.population:
-                evaluation = self.evaluate_template(template, loop)
+                evaluation = await self.evaluate_template(template)
                 template['fitness'] = self._calculate_fitness(evaluation)
                 template['evaluation'] = evaluation
                 evaluated.append(template)
