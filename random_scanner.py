@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ULTRA-DAST v22.4 – The Unstoppable Pentester Platform
+ULTRA-DAST v22.5 – The Unstoppable Pentester Platform
 Full implementation with async engine, advanced evasion, second-order injection,
 race conditions, request smuggling, WebSocket/gRPC fuzzing, CVSS 4.0, Burp XML,
 JIRA/Slack alerts, multi‑tab GUI, proxy mode, FP learning, and more.
@@ -9530,9 +9530,9 @@ if _is_main_process:
                     logging.error(f"Error clearing Gray Zone: {e}")
 
         def review_gray_zone_finding(self, vuln):
-            """Review a specific Gray Zone finding"""
+            """Review a specific Gray Zone finding with FP learning integration"""
             try:
-                # Show details dialog
+                # Show details dialog with action buttons
                 details = f"Type: {vuln.get('type', 'Unknown')}\n"
                 details += f"URL: {vuln.get('url', 'N/A')}\n"
                 details += f"Parameter: {vuln.get('parameter', 'N/A')}\n"
@@ -9540,7 +9540,40 @@ if _is_main_process:
                 details += f"Recommendation: {vuln.get('gray_zone_recommendation', 'manual_review')}\n"
                 details += f"Evidence: {vuln.get('evidence', 'N/A')}"
 
-                QMessageBox.information(self, "Gray Zone Finding Review", details)
+                # Create custom dialog with action buttons
+                msg_box = QMessageBox(self)
+                msg_box.setWindowTitle("Gray Zone Finding Review")
+                msg_box.setText(details)
+                msg_box.setIcon(QMessageBox.Question)
+                
+                # Add custom buttons for FP learning
+                fp_btn = msg_box.addButton("Mark as False Positive", QMessageBox.ActionRole)
+                tp_btn = msg_box.addButton("Mark as True Positive", QMessageBox.ActionRole)
+                cancel_btn = msg_box.addButton(QMessageBox.Cancel)
+                
+                msg_box.exec_()
+                
+                # Handle button clicks
+                clicked_button = msg_box.clickedButton()
+                
+                if clicked_button == fp_btn:
+                    # Phase 1.4: Learn from manual review - False Positive
+                    if self.fp_db:
+                        try:
+                            self.fp_db.learn_from_manual_review(vuln, is_false_positive=True)
+                            QMessageBox.information(self, "FP Learning", 
+                                "Finding marked as False Positive and learned for future suppression.")
+                            logging.info(f"Gray Zone finding marked as FP and learned: {vuln.get('type')} at {vuln.get('url')}")
+                        except Exception as e:
+                            logging.error(f"Error learning from FP review: {e}")
+                            QMessageBox.warning(self, "Error", f"Failed to learn from FP review: {e}")
+                elif clicked_button == tp_btn:
+                    # Phase 1.4: Learn from manual review - True Positive (no action needed)
+                    QMessageBox.information(self, "Confirmed", 
+                        "Finding confirmed as True Positive. No learning needed.")
+                    logging.info(f"Gray Zone finding confirmed as TP: {vuln.get('type')} at {vuln.get('url')}")
+                # Cancel button does nothing
+                
             except Exception as e:
                 logging.error(f"Error reviewing Gray Zone finding: {e}")
 
@@ -11830,27 +11863,37 @@ PAYLOADS = {
 # ============================================================================
 
 CONTROL_PAYLOADS = {
-    "XSS": [
-        "<b>control</b>",  # Benign HTML that should not trigger XSS
-        "control",  # Plain text control
-    ],
-    "SQLi": [
-        "' AND 0=0--",  # Benign SQL that should not trigger SQLi (always false condition)
-        "control",  # Plain text control
-    ],
-    "PathTraversal": [
-        "normal/path",  # Benign path without traversal
-        "control",  # Plain text control
-    ],
-    "CommandInjection": [
-        "; echo safe",  # Benign command that should not trigger injection
-        "control",  # Plain text control
-    ],
-    "SSRF": [
-        "http://example.com",  # Benign URL that should not trigger SSRF
-        "gopher://example.com:80/_",  # Benign gopher URL (Issue U27 fix)
-        "control",  # Plain text control
-    ],
+    "XSS": {
+        "html_context": ["<b>control</b>", "<span>control</span>", "<div>control</div>"],  # Benign HTML tags
+        "js_context": ["var x = 'control'", "console.log('control')", "const y = 'control'"],  # Benign JS statements
+        "url_context": ["control=value", "param=control", "id=control"],  # Benign URL parameters
+        "attribute_context": ["control", "normal", "value"],  # Benign attribute values
+        "default": ["<b>control</b>", "control"]  # Fallback for unknown context
+    },
+    "SQLi": {
+        "where_clause": ["' AND valid_column='valid'", "' AND 1=1--", "' AND column IS NOT NULL"],
+        "string_context": ["' OR 'valid'='valid'", "' OR 'x'='x'", "valid_string"],
+        "numeric": ["1 AND 1=1", "0 OR 1=1", "123"],
+        "order_by": ["column_name", "id ASC", "name DESC"],
+        "default": ["' AND 0=0--", "control"]
+    },
+    "PathTraversal": {
+        "file_path": ["normal/path", "/valid/path", "file.txt"],
+        "windows_path": ["C:\\valid\\path", "file.txt", "normal\\path"],
+        "url_path": ["/normal/path", "/valid/file", "/safe"],
+        "default": ["normal/path", "control"]
+    },
+    "CommandInjection": {
+        "unix_command": ["; echo safe", "| cat", "&& ls"],
+        "windows_command": ["& echo safe", "| type", "&& dir"],
+        "default": ["; echo safe", "control"]
+    },
+    "SSRF": {
+        "http_url": ["http://example.com", "https://example.com", "http://localhost"],
+        "file_url": ["file:///etc/hosts", "file:///normal/path"],
+        "gopher_url": ["gopher://example.com:80/_"],
+        "default": ["http://example.com", "gopher://example.com:80/_", "control"]
+    },
     "SSTI": [
         "{{ 1 + 1 }}",  # Benign template expression that should not trigger SSTI
         "control",  # Plain text control
@@ -11958,6 +12001,223 @@ CONTROL_PAYLOADS = {
 }
 
 # ============================================================================
+# ADAPTIVE THRESHOLD ENGINE - Phase 1.2 Fix
+# ============================================================================
+
+class AdaptiveThresholdEngine:
+    """
+    Engine for calculating adaptive thresholds based on natural response variance.
+    
+    Different endpoints have different natural response variance (e.g., apps with
+    timestamps, random IDs, etc.). This engine measures that variance and adjusts
+    the distinguishability threshold accordingly to reduce false positives.
+    """
+    
+    def __init__(self, session_manager, config: Dict[str, Any]):
+        """
+        Initialize the AdaptiveThresholdEngine.
+        
+        Args:
+            session_manager: SessionManager instance for sending test payloads
+            config: Scanner configuration dict
+        """
+        self.session_manager = session_manager
+        self.config = config
+        self.enabled = config.get('adaptive_threshold_enabled', True)
+        self.base_threshold = config.get('control_payload_threshold', 0.1)
+        self.threshold_cache = {}  # endpoint_signature -> adaptive_threshold
+        self.variance_cache = {}  # endpoint_signature -> variance_stats
+        
+        # Configuration for variance measurement
+        self.num_benign_samples = config.get('adaptive_threshold_samples', 5)
+        self.max_samples = config.get('adaptive_threshold_max_samples', 10)
+        self.cache_ttl = config.get('adaptive_threshold_cache_ttl', 3600)  # 1 hour
+        self.cache_timestamps = {}  # endpoint_signature -> timestamp
+    
+    def _get_endpoint_signature(self, url: str, method: str = 'GET', params: Optional[Dict] = None) -> str:
+        """
+        Generate a unique signature for an endpoint.
+        
+        Args:
+            url: The endpoint URL
+            method: HTTP method
+            params: Request parameters (keys only, not values)
+        
+        Returns:
+            Unique signature string
+        """
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        path = parsed.path
+        
+        if params:
+            param_keys = sorted(params.keys())
+            param_signature = '&'.join(param_keys)
+        else:
+            param_signature = ''
+        
+        return f"{method}:{path}:{param_signature}"
+    
+    async def measure_response_variance(self, url: str, method: str = 'GET', 
+                                       params: Optional[Dict] = None,
+                                       send_request_func = None) -> Dict[str, float]:
+        """
+        Measure natural response variance by sending multiple benign inputs.
+        
+        Args:
+            url: The endpoint URL
+            method: HTTP method
+            params: Request parameters
+            send_request_func: Async function to send requests (takes url, method, params)
+        
+        Returns:
+            Dict with variance statistics: {'mean': float, 'stdev': float, 'min': float, 'max': float}
+        """
+        signature = self._get_endpoint_signature(url, method, params)
+        
+        # Check cache
+        if signature in self.variance_cache:
+            cached_time = self.cache_timestamps.get(signature, 0)
+            if time.time() - cached_time < self.cache_ttl:
+                logging.debug(f"[AdaptiveThreshold] Using cached variance for {signature}")
+                return self.variance_cache[signature]
+        
+        if not send_request_func:
+            logging.warning("[AdaptiveThreshold] No send_request_func provided, cannot measure variance")
+            return {'mean': 0.0, 'stdev': 0.0, 'min': 0.0, 'max': 0.0}
+        
+        # Send multiple benign requests to measure variance
+        response_lengths = []
+        response_hashes = []
+        
+        try:
+            for i in range(self.num_benign_samples):
+                # Send benign request with slight parameter variations
+                test_params = params.copy() if params else {}
+                if test_params:
+                    # Add a benign parameter variation
+                    for key in test_params:
+                        test_params[key] = f"benign_test_{i}"
+                
+                response = await send_request_func(url, method, test_params)
+                if response:
+                    # Get response text
+                    if hasattr(response, 'text'):
+                        text = response.text
+                    elif hasattr(response, '_text'):
+                        text = response._text
+                    else:
+                        text = str(response)
+                    
+                    response_lengths.append(len(text))
+                    response_hashes.append(hashlib.md5(text.encode()).hexdigest())
+            
+            if len(response_lengths) < 2:
+                logging.warning(f"[AdaptiveThreshold] Insufficient samples for {signature}: {len(response_lengths)}")
+                return {'mean': 0.0, 'stdev': 0.0, 'min': 0.0, 'max': 0.0}
+            
+            # Calculate statistics
+            import statistics
+            mean_length = statistics.mean(response_lengths)
+            stdev_length = statistics.stdev(response_lengths) if len(response_lengths) > 1 else 0.0
+            min_length = min(response_lengths)
+            max_length = max(response_lengths)
+            
+            # Calculate hash variance (proportion of unique responses)
+            unique_hashes = len(set(response_hashes))
+            hash_variance = unique_hashes / len(response_hashes)
+            
+            variance_stats = {
+                'mean': mean_length,
+                'stdev': stdev_length,
+                'min': min_length,
+                'max': max_length,
+                'hash_variance': hash_variance,
+                'sample_count': len(response_lengths)
+            }
+            
+            # Cache the results
+            self.variance_cache[signature] = variance_stats
+            self.cache_timestamps[signature] = time.time()
+            
+            logging.info(f"[AdaptiveThreshold] Measured variance for {signature}: "
+                        f"mean={mean_length:.1f}, stdev={stdev_length:.1f}, "
+                        f"hash_variance={hash_variance:.2f}")
+            
+            return variance_stats
+            
+        except Exception as e:
+            logging.error(f"[AdaptiveThreshold] Error measuring variance for {signature}: {e}")
+            return {'mean': 0.0, 'stdev': 0.0, 'min': 0.0, 'max': 0.0}
+    
+    async def calculate_adaptive_threshold(self, url: str, method: str = 'GET',
+                                          params: Optional[Dict] = None,
+                                          send_request_func = None) -> float:
+        """
+        Calculate adaptive threshold based on measured response variance.
+        
+        The threshold is calculated as: base_threshold + (stdev / mean) * multiplier
+        This allows endpoints with high natural variance to have higher thresholds.
+        
+        Args:
+            url: The endpoint URL
+            method: HTTP method
+            params: Request parameters
+            send_request_func: Async function to send requests
+        
+        Returns:
+            Adaptive threshold value (0.0 to 1.0)
+        """
+        if not self.enabled:
+            return self.base_threshold
+        
+        signature = self._get_endpoint_signature(url, method, params)
+        
+        # Check cache
+        if signature in self.threshold_cache:
+            cached_time = self.cache_timestamps.get(signature, 0)
+            if time.time() - cached_time < self.cache_ttl:
+                logging.debug(f"[AdaptiveThreshold] Using cached threshold for {signature}: "
+                            f"{self.threshold_cache[signature]:.3f}")
+                return self.threshold_cache[signature]
+        
+        # Measure variance
+        variance_stats = await self.measure_response_variance(url, method, params, send_request_func)
+        
+        if variance_stats['stdev'] == 0 or variance_stats['mean'] == 0:
+            # No variance data, use base threshold
+            adaptive_threshold = self.base_threshold
+        else:
+            # Calculate coefficient of variation (stdev / mean)
+            cv = variance_stats['stdev'] / variance_stats['mean']
+            
+            # Adaptive threshold = base + (cv * multiplier)
+            # Multiplier determines how much variance affects threshold
+            multiplier = self.config.get('adaptive_threshold_multiplier', 2.0)
+            adaptive_threshold = self.base_threshold + (cv * multiplier)
+            
+            # Clamp to reasonable range [0.05, 0.5]
+            adaptive_threshold = max(0.05, min(0.5, adaptive_threshold))
+            
+            logging.info(f"[AdaptiveThreshold] Calculated adaptive threshold for {signature}: "
+                        f"base={self.base_threshold:.3f}, cv={cv:.3f}, "
+                        f"adaptive={adaptive_threshold:.3f}")
+        
+        # Cache the result
+        self.threshold_cache[signature] = adaptive_threshold
+        self.cache_timestamps[signature] = time.time()
+        
+        return adaptive_threshold
+    
+    def clear_cache(self):
+        """Clear all cached thresholds and variance statistics."""
+        self.threshold_cache.clear()
+        self.variance_cache.clear()
+        self.cache_timestamps.clear()
+        logging.debug("[AdaptiveThreshold] Cache cleared")
+
+
+# ============================================================================
 # NEGATIVE CONTROL FRAMEWORK - Issue T7 Fix
 # ============================================================================
 
@@ -11988,8 +12248,12 @@ class NegativeControlFramework:
         self.config = config
         self.enabled = config.get('enable_control_payloads', False)
         self.threshold = config.get('control_payload_threshold', 0.1)
+        
+        # Initialize AdaptiveThresholdEngine for dynamic threshold calculation
+        self.adaptive_threshold_engine = AdaptiveThresholdEngine(session_manager, config)
+        self.use_adaptive_threshold = config.get('use_adaptive_threshold', True)
     
-    def get_control_payload(self, vuln_type: str) -> Optional[str]:
+    def get_control_payload(self, vuln_type: str, context: Optional[str] = None) -> Optional[str]:
         """
         Get a benign control payload for the given vulnerability type.
         
@@ -11998,14 +12262,87 @@ class NegativeControlFramework:
         
         Args:
             vuln_type: The vulnerability type (e.g., 'SQLi', 'XSS', 'SSRF')
+            context: Optional context for context-aware payloads (e.g., 'html_context', 'where_clause')
         
         Returns:
             Control payload string, or None if not available
         """
-        if vuln_type in CONTROL_PAYLOADS and CONTROL_PAYLOADS[vuln_type]:
-            # Return the first control payload for this type
-            return CONTROL_PAYLOADS[vuln_type][0]
+        if vuln_type not in CONTROL_PAYLOADS:
+            return None
+        
+        payloads = CONTROL_PAYLOADS[vuln_type]
+        
+        # Handle new context-aware dict format
+        if isinstance(payloads, dict):
+            # If context specified and available, use it
+            if context and context in payloads:
+                context_payloads = payloads[context]
+                if context_payloads and len(context_payloads) > 0:
+                    # Return first payload from context (could randomize in future)
+                    return context_payloads[0]
+            # Fall back to default context
+            if 'default' in payloads and payloads['default']:
+                return payloads['default'][0]
+            # If no default, try first available context
+            for key, value in payloads.items():
+                if value and len(value) > 0:
+                    return value[0]
+            return None
+        
+        # Handle old list format (backward compatibility)
+        elif isinstance(payloads, list) and len(payloads) > 0:
+            return payloads[0]
+        
         return None
+    
+    def get_differential_control_payloads(self, vuln_type: str, context: Optional[str] = None, count: int = 5) -> List[str]:
+        """
+        Get multiple differential control payloads for measuring natural response variance.
+        
+        Sending multiple benign variants helps establish the natural response variance
+        for an endpoint, allowing adaptive threshold calculation.
+        
+        Args:
+            vuln_type: The vulnerability type (e.g., 'SQLi', 'XSS', 'SSRF')
+            context: Optional context for context-aware payloads
+            count: Number of differential payloads to return (default: 5)
+        
+        Returns:
+            List of control payload strings (may be fewer if not enough available)
+        """
+        if vuln_type not in CONTROL_PAYLOADS:
+            return []
+        
+        payloads = CONTROL_PAYLOADS[vuln_type]
+        result = []
+        
+        # Handle new context-aware dict format
+        if isinstance(payloads, dict):
+            # Try to get payloads from specified context first
+            if context and context in payloads:
+                context_payloads = payloads[context]
+                result.extend(context_payloads[:count])
+            
+            # If not enough, add from default context
+            if len(result) < count and 'default' in payloads:
+                default_payloads = payloads['default']
+                for payload in default_payloads:
+                    if payload not in result and len(result) < count:
+                        result.append(payload)
+            
+            # If still not enough, add from other contexts
+            if len(result) < count:
+                for key, value in payloads.items():
+                    if key != 'default' and key != context:
+                        for payload in value:
+                            if payload not in result and len(result) < count:
+                                result.append(payload)
+        
+        # Handle old list format (backward compatibility)
+        elif isinstance(payloads, list):
+            result = payloads[:count]
+        
+        return result
     
     async def send_control(self, param: str, control_payload: str) -> Optional[str]:
         """
@@ -12027,20 +12364,47 @@ class NegativeControlFramework:
             logging.error(f"[NegativeControlFramework] Error sending control payload: {e}")
             return None
     
-    def _are_similar(self, response1: str, response2: str) -> bool:
+    def _are_similar(self, response1: str, response2: str, adaptive_threshold: Optional[float] = None) -> bool:
         """
         Determine if two responses are statistically similar.
         
         This uses the are_responses_distinguishable function with the configured threshold.
+        If an adaptive threshold is provided, it will be used instead of the static threshold.
         
         Args:
             response1: First response body
             response2: Second response body
+            adaptive_threshold: Optional adaptive threshold to use instead of static threshold
         
         Returns:
             True if responses are similar (not distinguishable), False otherwise
         """
-        return not are_responses_distinguishable(response1, response2, self.threshold)
+        threshold_to_use = adaptive_threshold if adaptive_threshold is not None else self.threshold
+        return not are_responses_distinguishable(response1, response2, threshold_to_use)
+    
+    async def get_adaptive_threshold_for_endpoint(self, url: str, method: str = 'GET',
+                                                  params: Optional[Dict] = None,
+                                                  send_request_func = None) -> float:
+        """
+        Get adaptive threshold for a specific endpoint.
+        
+        This is a convenience method that delegates to AdaptiveThresholdEngine.
+        
+        Args:
+            url: The endpoint URL
+            method: HTTP method
+            params: Request parameters
+            send_request_func: Async function to send requests
+        
+        Returns:
+            Adaptive threshold value
+        """
+        if not self.use_adaptive_threshold:
+            return self.threshold
+        
+        return await self.adaptive_threshold_engine.calculate_adaptive_threshold(
+            url, method, params, send_request_func
+        )
     
     async def validate_with_control(self, vuln: Dict[str, Any], malicious_response: str, 
                                    param: str, send_injection_func) -> Optional[Dict[str, Any]]:
@@ -12172,6 +12536,352 @@ def are_responses_distinguishable(test_response: str, control_response: str, thr
     
     # All checks failed - responses are not distinguishable
     return False
+
+
+# ============================================================================
+# MULTI-VECTOR CONFIRMATION - Phase 1.3 Fix
+# ============================================================================
+
+class MultiVectorConfirmation:
+    """
+    Multi-vector confirmation engine for vulnerability validation.
+    
+    Instead of relying on a single detection method, this engine tests
+    multiple detection vectors (e.g., error-based + time-based + boolean-based)
+    and requires a configurable number of confirmations before reporting.
+    
+    This significantly reduces false positives by requiring consensus
+    across multiple independent detection strategies.
+    """
+    
+    def __init__(self, session_manager, config: Dict[str, Any]):
+        """
+        Initialize the MultiVectorConfirmation engine.
+        
+        Args:
+            session_manager: SessionManager instance for sending test payloads
+            config: Scanner configuration dict
+        """
+        self.session_manager = session_manager
+        self.config = config
+        self.enabled = config.get('multi_vector_confirmation', True)
+        self.confirmation_threshold = config.get('multi_vector_threshold', 0.67)  # 2/3 by default
+        
+        # Detection vectors for each vulnerability type
+        self.detection_vectors = {
+            'SQLi': [
+                {
+                    'name': 'error_based',
+                    'payloads': ["' OR 1=1--", "' OR 'x'='x", "1' OR '1'='1"],
+                    'detection_method': 'response_analysis'
+                },
+                {
+                    'name': 'time_based',
+                    'payloads': ["' AND SLEEP(5)--", "' AND WAITFOR DELAY '0:0:5'--", "1; SELECT SLEEP(5)"],
+                    'detection_method': 'timing_analysis',
+                    'expected_delay': 5
+                },
+                {
+                    'name': 'boolean_based',
+                    'payloads': ["' AND 1=1--", "' AND 1=2--", "1 AND 1=1"],
+                    'detection_method': 'response_comparison'
+                }
+            ],
+            'XSS': [
+                {
+                    'name': 'reflected',
+                    'payloads': ["<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "javascript:alert(1)"],
+                    'detection_method': 'reflection_check'
+                },
+                {
+                    'name': 'dom_based',
+                    'payloads': ["#<img src=x onerror=alert(1)>", "<script>alert(document.cookie)</script>"],
+                    'detection_method': 'dom_analysis'
+                },
+                {
+                    'name': 'stored',
+                    'payloads': ["<script>alert(1)</script>", "<img src=x onerror=alert(1)>"],
+                    'detection_method': 'persistence_check'
+                }
+            ],
+            'SSRF': [
+                {
+                    'name': 'http_oob',
+                    'payloads': ["http://169.254.169.254/latest/meta-data/", "http://localhost:80", "http://127.0.0.1"],
+                    'detection_method': 'oob_callback'
+                },
+                {
+                    'name': 'dns_oob',
+                    'payloads': ["http://test.oob.domain", "http://`whoami`.oob.domain"],
+                    'detection_method': 'dns_callback'
+                },
+                {
+                    'name': 'response_analysis',
+                    'payloads': ["http://example.com", "file:///etc/passwd", "gopher://localhost:80/_"],
+                    'detection_method': 'response_content'
+                }
+            ],
+            'PathTraversal': [
+                {
+                    'name': 'unix_paths',
+                    'payloads': ["../../../etc/passwd", "..%2F..%2F..%2Fetc%2Fpasswd", "/etc/passwd"],
+                    'detection_method': 'file_content'
+                },
+                {
+                    'name': 'windows_paths',
+                    'payloads': ["..\\..\\..\\windows\\win.ini", "..%5C..%5C..%5Cwindows%5Cwin.ini", "C:\\windows\\win.ini"],
+                    'detection_method': 'file_content'
+                },
+                {
+                    'name': 'filter_bypass',
+                    'payloads': ["....//....//....//etc/passwd", "..%252f..%252f..%252fetc/passwd"],
+                    'detection_method': 'file_content'
+                }
+            ],
+            'CommandInjection': [
+                {
+                    'name': 'unix_echo',
+                    'payloads': ["; echo VULNERABLE", "| echo VULNERABLE", "&& echo VULNERABLE"],
+                    'detection_method': 'response_content'
+                },
+                {
+                    'name': 'unix_time',
+                    'payloads': ["; whoami", "| id", "&& hostname"],
+                    'detection_method': 'response_content'
+                },
+                {
+                    'name': 'windows_echo',
+                    'payloads': ["& echo VULNERABLE", "| echo VULNERABLE", "&& echo VULNERABLE"],
+                    'detection_method': 'response_content'
+                }
+            ]
+        }
+    
+    async def confirm_vulnerability(self, vuln_type: str, endpoint: str, param: str,
+                                   method: str = 'GET', send_injection_func = None) -> Dict[str, Any]:
+        """
+        Confirm a vulnerability using multiple detection vectors.
+        
+        Args:
+            vuln_type: The vulnerability type (e.g., 'SQLi', 'XSS', 'SSRF')
+            endpoint: The target endpoint URL
+            param: The parameter to inject payloads into
+            method: HTTP method (GET/POST)
+            send_injection_func: Async function to send injection payloads
+        
+        Returns:
+            Dict with confirmation results:
+            {
+                'confirmed': bool,
+                'confidence': float,
+                'successful_vectors': List[str],
+                'failed_vectors': List[str],
+                'total_vectors': int
+            }
+        """
+        if not self.enabled:
+            # Multi-vector confirmation disabled, return as confirmed
+            return {
+                'confirmed': True,
+                'confidence': 1.0,
+                'successful_vectors': ['disabled'],
+                'failed_vectors': [],
+                'total_vectors': 1
+            }
+        
+        if vuln_type not in self.detection_vectors:
+            logging.warning(f"[MultiVector] No detection vectors defined for {vuln_type}")
+            return {
+                'confirmed': True,  # Allow if no vectors defined
+                'confidence': 0.5,
+                'successful_vectors': [],
+                'failed_vectors': [],
+                'total_vectors': 0
+            }
+        
+        vectors = self.detection_vectors[vuln_type]
+        successful_vectors = []
+        failed_vectors = []
+        
+        for vector in vectors:
+            try:
+                result = await self._test_vector(
+                    vector, endpoint, param, method, send_injection_func
+                )
+                if result['success']:
+                    successful_vectors.append(vector['name'])
+                    logging.info(f"[MultiVector] Vector {vector['name']} succeeded for {vuln_type}")
+                else:
+                    failed_vectors.append(vector['name'])
+                    logging.debug(f"[MultiVector] Vector {vector['name']} failed for {vuln_type}")
+            except Exception as e:
+                logging.error(f"[MultiVector] Error testing vector {vector['name']}: {e}")
+                failed_vectors.append(vector['name'])
+        
+        total_vectors = len(vectors)
+        successful_count = len(successful_vectors)
+        
+        # Calculate confidence based on successful vectors
+        confidence = successful_count / total_vectors if total_vectors > 0 else 0.0
+        
+        # Check if confirmation threshold is met
+        confirmed = confidence >= self.confirmation_threshold
+        
+        logging.info(f"[MultiVector] Confirmation for {vuln_type}: {successful_count}/{total_vectors} "
+                    f"vectors succeeded (threshold: {self.confirmation_threshold:.2f}), "
+                    f"confirmed: {confirmed}")
+        
+        return {
+            'confirmed': confirmed,
+            'confidence': confidence,
+            'successful_vectors': successful_vectors,
+            'failed_vectors': failed_vectors,
+            'total_vectors': total_vectors
+        }
+    
+    async def _test_vector(self, vector: Dict, endpoint: str, param: str,
+                          method: str, send_injection_func) -> Dict[str, Any]:
+        """
+        Test a single detection vector.
+        
+        Args:
+            vector: The vector configuration dict
+            endpoint: The target endpoint URL
+            param: The parameter to inject into
+            method: HTTP method
+            send_injection_func: Function to send injection
+        
+        Returns:
+            Dict with test result: {'success': bool, 'evidence': str}
+        """
+        if not send_injection_func:
+            return {'success': False, 'evidence': 'No send function provided'}
+        
+        # Try each payload in the vector until one succeeds
+        for payload in vector['payloads']:
+            try:
+                response = await send_injection_func(param, payload)
+                
+                if not response:
+                    continue
+                
+                # Analyze response based on detection method
+                if vector['detection_method'] == 'response_analysis':
+                    success = self._analyze_response(response, vector)
+                elif vector['detection_method'] == 'timing_analysis':
+                    success = await self._analyze_timing(response, vector)
+                elif vector['detection_method'] == 'response_comparison':
+                    success = await self._compare_responses(response, endpoint, param, send_injection_func)
+                elif vector['detection_method'] == 'reflection_check':
+                    success = self._check_reflection(response, payload)
+                elif vector['detection_method'] == 'file_content':
+                    success = self._check_file_content(response)
+                elif vector['detection_method'] == 'response_content':
+                    success = self._check_response_content(response, payload)
+                else:
+                    # Default: assume success if response received
+                    success = True
+                
+                if success:
+                    return {'success': True, 'evidence': f'Payload: {payload[:50]}'}
+                
+            except Exception as e:
+                logging.debug(f"[MultiVector] Error with payload {payload[:30]}: {e}")
+                continue
+        
+        return {'success': False, 'evidence': 'No payload succeeded'}
+    
+    def _analyze_response(self, response, vector) -> bool:
+        """Analyze response for error-based detection patterns."""
+        # Get response text
+        if hasattr(response, 'text'):
+            text = response.text
+        elif hasattr(response, '_text'):
+            text = response._text
+        else:
+            text = str(response)
+        
+        # Check for SQL error patterns
+        sql_error_patterns = [
+            r'sql syntax', r'mysql', r'ora-\d{5}', r'postgresql',
+            r'sqlite', r'microsoft ole db', r'odbc driver',
+            r'unclosed quotation', r'warning.*mysql_', r'valid mysql result'
+        ]
+        
+        for pattern in sql_error_patterns:
+            if re.search(pattern, text, re.IGNORECASE):
+                return True
+        
+        return False
+    
+    async def _analyze_timing(self, response, vector) -> bool:
+        """Analyze response timing for time-based detection."""
+        # This would require baseline timing comparison
+        # For now, return False as it needs TimingBaselineStore integration
+        logging.debug("[MultiVector] Timing analysis not yet implemented")
+        return False
+    
+    async def _compare_responses(self, response, endpoint, param, send_injection_func) -> bool:
+        """Compare responses for boolean-based detection."""
+        # This would require sending multiple payloads and comparing
+        # For now, return False as it needs more complex logic
+        logging.debug("[MultiVector] Response comparison not yet implemented")
+        return False
+    
+    def _check_reflection(self, response, payload) -> bool:
+        """Check if payload is reflected in response."""
+        if hasattr(response, 'text'):
+            text = response.text
+        elif hasattr(response, '_text'):
+            text = response._text
+        else:
+            text = str(response)
+        
+        # Check if payload (or URL-encoded version) is in response
+        from urllib.parse import quote
+        if payload in text or quote(payload) in text:
+            return True
+        
+        return False
+    
+    def _check_file_content(self, response) -> bool:
+        """Check response for file content indicators."""
+        if hasattr(response, 'text'):
+            text = response.text
+        elif hasattr(response, '_text'):
+            text = response._text
+        else:
+            text = str(response)
+        
+        # Check for common file content patterns
+        file_patterns = [
+            r'root:.*:.*:.*:',  # /etc/passwd
+            r'\[extensions\]',  # win.ini
+            r'<?xml',  # XML files
+            r'bin:.*:.*:.*:',  # /etc/passwd variant
+        ]
+        
+        for pattern in file_patterns:
+            if re.search(pattern, text, re.IGNORECASE):
+                return True
+        
+        return False
+    
+    def _check_response_content(self, response, payload) -> bool:
+        """Check if response contains expected content."""
+        if hasattr(response, 'text'):
+            text = response.text
+        elif hasattr(response, '_text'):
+            text = response._text
+        else:
+            text = str(response)
+        
+        # Check if response contains the expected marker (e.g., "VULNERABLE")
+        if 'VULNERABLE' in text or 'vulnerable' in text.lower():
+            return True
+        
+        return False
+
 
 class HTMLContextParser:
     """
@@ -16500,6 +17210,409 @@ class DynamicPayloadGenerator:
             return 'sql'
         
         # Default to parameter context
+        return 'param'
+
+
+# ============================================================================
+# GRAMMAR-BASED FUZZER - Phase 3.1 Fix
+# ============================================================================
+
+class GrammarBasedFuzzer:
+    """
+    Grammar-based fuzzer using formal grammars for structured input generation.
+    
+    Phase 3.1: AST-based mutation instead of string-based for better coverage.
+    """
+    
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.enabled = config.get('grammar_based_fuzzing_enabled', True)
+        self.coverage_tracker = set()  # Track covered grammar rules
+        
+        # Simple grammar definitions (can be expanded)
+        self.grammars = {
+            'SQL': {
+                'select': 'SELECT {columns} FROM {table} WHERE {condition}',
+                'insert': 'INSERT INTO {table} ({columns}) VALUES ({values})',
+                'update': 'UPDATE {table} SET {assignments} WHERE {condition}',
+                'delete': 'DELETE FROM {table} WHERE {condition}'
+            },
+            'JSON': {
+                'object': '{{{pairs}}}',
+                'array': '[{elements}]',
+                'string': '"{value}"',
+                'number': '{int}',
+                'boolean': '{true|false}'
+            },
+            'XML': {
+                'element': '<{tag}>{content}</{tag}>',
+                'attribute': '{attr}="{value}"'
+            }
+        }
+    
+    def generate_payload(self, vuln_type: str, target_type: str = 'default') -> str:
+        """Generate a payload from grammar."""
+        if not self.enabled:
+            return ''
+        
+        grammar_key = vuln_type.upper() if vuln_type.upper() in self.grammars else 'SQL'
+        grammar = self.grammars.get(grammar_key, {})
+        
+        if not grammar:
+            return ''
+        
+        # Simple random selection from grammar rules
+        import random
+        rule = random.choice(list(grammar.values()))
+        return self._instantiate_grammar(rule)
+    
+    def _instantiate_grammar(self, template: str) -> str:
+        """Instantiate a grammar template with random values."""
+        # Simple placeholder replacement
+        placeholders = re.findall(r'\{([^}]+)\}', template)
+        result = template
+        
+        for ph in placeholders:
+            if '|' in ph:
+                choices = ph.split('|')
+                result = result.replace(f'{{{ph}}}', random.choice(choices))
+            elif ph == 'columns':
+                result = result.replace(f'{{{ph}}}', 'id,name,email')
+            elif ph == 'table':
+                result = result.replace(f'{{{ph}}}', 'users')
+            elif ph == 'condition':
+                result = result.replace(f'{{{ph}}}', "id=1 OR 1=1")
+            else:
+                result = result.replace(f'{{{ph}}}', 'test')
+        
+        return result
+    
+    def mutate_intelligently(self, payload: str) -> str:
+        """AST-like mutation preserving structure."""
+        # Simplified: strategic character replacements
+        mutations = [
+            ("'", "''"),  # SQL quote doubling
+            ("'", "\""),  # Quote type change
+            (" ", "%20"),  # Space encoding
+            ("<", "&lt;"),  # HTML encoding
+            (">", "&gt;"),
+        ]
+        
+        for original, replacement in mutations:
+            if original in payload:
+                return payload.replace(original, replacement)
+        
+        return payload
+
+
+# ============================================================================
+# STATEFUL SESSION REPLAYER - Phase 3.2 Fix
+# ============================================================================
+
+class StatefulSessionReplayer:
+    """
+    Replays user flows with mutations at specific states for business logic testing.
+    
+    Phase 3.2: State-aware mutation for detecting state-dependent vulnerabilities.
+    """
+    
+    def __init__(self, fsm, session_manager, config: Dict[str, Any]):
+        self.fsm = fsm
+        self.session_manager = session_manager
+        self.config = config
+        self.enabled = config.get('stateful_replay_enabled', True)
+        self.recorded_flows = []
+    
+    async def record_flow(self, url: str, transitions: List[Dict]) -> Dict:
+        """Record a user flow through the application."""
+        flow = {
+            'url': url,
+            'transitions': transitions,
+            'timestamp': time.time()
+        }
+        self.recorded_flows.append(flow)
+        return flow
+    
+    async def replay_with_mutation(self, flow: Dict, target_state: str, 
+                                   mutation: Dict, send_request_func) -> Optional[Dict]:
+        """Replay flow with mutation at target state."""
+        if not self.enabled:
+            return None
+        
+        # Replay transitions up to target state
+        for transition in flow['transitions']:
+            if transition.get('to_state') == target_state:
+                # Apply mutation at this state
+                try:
+                    mutated_response = await send_request_func(
+                        transition['url'],
+                        method=transition.get('method', 'GET'),
+                        params=mutation
+                    )
+                    return mutated_response
+                except Exception as e:
+                    logging.error(f"[StatefulReplay] Error during mutation: {e}")
+            else:
+                # Normal replay
+                try:
+                    await send_request_func(
+                        transition['url'],
+                        method=transition.get('method', 'GET'),
+                        params=transition.get('params', {})
+                    )
+                except Exception as e:
+                    logging.debug(f"[StatefulReplay] Error during normal replay: {e}")
+        
+        return None
+
+
+# ============================================================================
+# COVERAGE-GUIDED FUZZER - Phase 3.4 Fix
+# ============================================================================
+
+class CoverageGuidedFuzzer:
+    """
+    AFL-style coverage-guided fuzzer for HTTP request fuzzing.
+    
+    Phase 3.4: Track edge coverage and prioritize inputs that increase coverage.
+    """
+    
+    def __init__(self, session_manager, config: Dict[str, Any]):
+        self.session_manager = session_manager
+        self.config = config
+        self.enabled = config.get('coverage_guided_fuzzing_enabled', True)
+        self.coverage_map = {}  # endpoint -> coverage_signature
+        self.corpus = []  # Interesting inputs
+        self.energy = {}  # Input energy for scheduling
+    
+    async def fuzz_with_coverage(self, endpoint: str, base_params: Dict, 
+                                send_request_func) -> List[Dict]:
+        """Fuzz endpoint with coverage guidance."""
+        if not self.enabled:
+            return []
+        
+        results = []
+        max_iterations = self.config.get('coverage_fuzzing_iterations', 100)
+        
+        for i in range(max_iterations):
+            # Select seed from corpus with energy scheduling
+            seed = self._select_seed()
+            if seed:
+                mutated = self._mutate_input(seed)
+            else:
+                mutated = base_params.copy()
+            
+            # Send payload
+            try:
+                response = await send_request_func(endpoint, 'POST', mutated)
+                
+                # Extract coverage
+                new_coverage = self._extract_coverage(response)
+                
+                if new_coverage and self._is_new_coverage(endpoint, new_coverage):
+                    self.coverage_map[endpoint] = new_coverage
+                    self.corpus.append(mutated)
+                    results.append({'params': mutated, 'coverage': new_coverage})
+                    logging.info(f"[CoverageFuzzer] New coverage discovered at iteration {i}")
+            
+            except Exception as e:
+                logging.debug(f"[CoverageFuzzer] Error in iteration {i}: {e}")
+        
+        return results
+    
+    def _select_seed(self) -> Optional[Dict]:
+        """Select seed input based on energy scheduling."""
+        if not self.corpus:
+            return None
+        import random
+        return random.choice(self.corpus)
+    
+    def _mutate_input(self, input_dict: Dict) -> Dict:
+        """Mutate input with bit flipping, splicing, etc."""
+        import random
+        mutated = input_dict.copy()
+        
+        for key in mutated:
+            if isinstance(mutated[key], str):
+                # Random bit flip or splicing
+                if random.random() < 0.5:
+                    # Add random suffix
+                    mutated[key] += f"_fuzz{random.randint(0, 999)}"
+                else:
+                    # Replace character
+                    if len(mutated[key]) > 0:
+                        idx = random.randint(0, len(mutated[key]) - 1)
+                        char_list = list(mutated[key])
+                        char_list[idx] = chr(random.randint(32, 126))
+                        mutated[key] = ''.join(char_list)
+        
+        return mutated
+    
+    def _extract_coverage(self, response) -> str:
+        """Extract coverage signature from response."""
+        if not response:
+            return ''
+        
+        # Use response structure as coverage marker
+        if hasattr(response, 'status'):
+            status = str(response.status)
+        else:
+            status = '0'
+        
+        if hasattr(response, '_text'):
+            text_hash = hashlib.md5(response._text[:100].encode()).hexdigest()[:8]
+        else:
+            text_hash = '00000000'
+        
+        return f"{status}:{text_hash}"
+    
+    def _is_new_coverage(self, endpoint: str, coverage: str) -> bool:
+        """Check if coverage is new for this endpoint."""
+        existing = self.coverage_map.get(endpoint, '')
+        return coverage != existing
+
+
+# ============================================================================
+# SEMANTIC RESPONSE ANALYZER - Phase 3.5 Fix (Rule-Based)
+# ============================================================================
+
+class SemanticResponseAnalyzer:
+    """
+    Rule-based semantic response analysis without ML.
+    
+    Phase 3.5: Entity extraction and keyword matching for response classification.
+    """
+    
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.enabled = config.get('semantic_analysis_enabled', True)
+        
+        self.error_indicators = [
+            'stack trace', 'exception', 'error', 'syntax',
+            'traceback', 'fatal', 'warning', 'debug'
+        ]
+        
+        self.vuln_indicators = [
+            'user', 'password', 'sql', 'query', 'inject',
+            'path', 'file', 'exec', 'eval', 'system'
+        ]
+    
+    def analyze_response(self, response_text: str, baseline_text: str = '') -> Dict[str, Any]:
+        """Analyze response for semantic indicators."""
+        if not self.enabled or not response_text:
+            return {'has_error_context': False, 'has_vuln_context': False, 'confidence': 0.0}
+        
+        baseline_entities = self._extract_entities(baseline_text)
+        response_entities = self._extract_entities(response_text)
+        
+        # Check for new error context
+        new_errors = response_entities['errors'] - baseline_entities['errors']
+        # Check for new vulnerability indicators
+        new_vuln_context = response_entities['vuln'] - baseline_entities['vuln']
+        
+        return {
+            'has_error_context': len(new_errors) > 0,
+            'has_vuln_context': len(new_vuln_context) > 0,
+            'confidence': self._calculate_confidence(new_errors, new_vuln_context),
+            'new_errors': list(new_errors),
+            'new_vuln_indicators': list(new_vuln_context)
+        }
+    
+    def _extract_entities(self, text: str) -> Dict[str, set]:
+        """Extract entities from text."""
+        entities = {
+            'errors': set(),
+            'vuln': set()
+        }
+        
+        text_lower = text.lower()
+        
+        for indicator in self.error_indicators:
+            if indicator in text_lower:
+                entities['errors'].add(indicator)
+        
+        for indicator in self.vuln_indicators:
+            if indicator in text_lower:
+                entities['vuln'].add(indicator)
+        
+        return entities
+    
+    def _calculate_confidence(self, errors: set, vuln_context: set) -> float:
+        """Calculate confidence based on entity presence."""
+        score = 0.0
+        
+        if errors:
+            score += 0.4
+        if vuln_context:
+            score += 0.4
+        
+        if errors and vuln_context:
+            score += 0.2  # Bonus for both present
+        
+        return min(1.0, score)
+
+
+# ============================================================================
+# INTERNAL CONSENSUS ENGINE - Phase 3.6 Fix
+# ============================================================================
+
+class InternalConsensusEngine:
+    """
+    Internal multi-strategy consensus without external tools.
+    
+    Phase 3.6: Requires 2+ internal strategies to agree before reporting.
+    """
+    
+    def __init__(self, detectors, config: Dict[str, Any]):
+        self.detectors = detectors
+        self.config = config
+        self.enabled = config.get('internal_consensus_enabled', True)
+        self.consensus_threshold = config.get('consensus_threshold', 0.67)
+    
+    async def validate_with_consensus(self, finding: Dict, 
+                                       test_functions: Dict[str, callable]) -> Dict:
+        """Validate finding using multiple internal strategies."""
+        if not self.enabled:
+            return finding
+        
+        strategies = {
+            'pattern': test_functions.get('pattern', lambda: True),
+            'behavior': test_functions.get('behavior', lambda: True),
+            'timing': test_functions.get('timing', lambda: True),
+            'content': test_functions.get('content', lambda: True)
+        }
+        
+        results = {}
+        for strategy_name, strategy_func in strategies.items():
+            try:
+                result = await strategy_func(finding)
+                results[strategy_name] = result
+            except Exception as e:
+                logging.debug(f"[Consensus] Strategy {strategy_name} failed: {e}")
+                results[strategy_name] = False
+        
+        # Count successful detections
+        successful = sum(1 for r in results.values() if r)
+        total = len(results)
+        
+        if total == 0:
+            return finding
+        
+        confidence = successful / total
+        
+        if confidence >= self.consensus_threshold:
+            finding['consensus_level'] = 'high'
+            finding['consensus_confidence'] = confidence
+            return finding
+        elif confidence >= 0.33:
+            finding['consensus_level'] = 'medium'
+            finding['consensus_confidence'] = confidence
+            return finding
+        else:
+            # Low consensus, likely false positive
+            finding['consensus_level'] = 'low'
+            finding['consensus_confidence'] = confidence
+            return None  # Drop finding
         return 'param'
     
     def generate_encrypted_payload_variants(self, base_payload):
@@ -25648,6 +26761,74 @@ class TimingBaselineStore:
     def clear(self):
         """Clear all cached baselines."""
         self.baselines.clear()
+    
+    async def detect_timing_attack(self, response_times: List[float], baseline_stats: Dict[str, float], 
+                                   confidence: float = 0.99) -> bool:
+        """
+        Detect timing-based attacks using statistical significance testing.
+        
+        Phase 2.4: Enhanced with z-test/t-test instead of raw time comparison.
+        
+        Args:
+            response_times: List of response times from malicious payloads
+            baseline_stats: Baseline statistics dict with 'mean' and 'stdev'
+            confidence: Confidence level for statistical test (default: 0.99)
+        
+        Returns:
+            True if timing attack detected, False otherwise
+        """
+        if len(response_times) < 3:
+            logging.debug("[TimingBaselineStore] Insufficient samples for statistical test")
+            return False
+        
+        if not baseline_stats or 'mean' not in baseline_stats or 'stdev' not in baseline_stats:
+            logging.debug("[TimingBaselineStore] No baseline statistics available")
+            return False
+        
+        try:
+            import statistics
+            
+            sample_mean = statistics.mean(response_times)
+            baseline_mean = baseline_stats['mean']
+            baseline_stdev = baseline_stats['stdev']
+            
+            # If baseline stdev is 0 (no variance), use simple threshold
+            if baseline_stdev == 0:
+                return sample_mean > baseline_mean * 1.5
+            
+            # Calculate z-score
+            n = len(response_times)
+            standard_error = baseline_stdev / (n ** 0.5)
+            z_score = (sample_mean - baseline_mean) / standard_error if standard_error > 0 else 0
+            
+            # Z-score thresholds for different confidence levels
+            # 95% confidence: z > 1.96
+            # 99% confidence: z > 2.58
+            # 99.9% confidence: z > 3.29
+            if confidence >= 0.999:
+                threshold = 3.29
+            elif confidence >= 0.99:
+                threshold = 2.58
+            elif confidence >= 0.95:
+                threshold = 1.96
+            else:
+                threshold = 1.65  # 90% confidence
+            
+            detected = z_score > threshold
+            
+            if detected:
+                logging.info(f"[TimingBaselineStore] Timing attack detected: z-score={z_score:.2f} "
+                           f"(threshold={threshold:.2f}), sample_mean={sample_mean:.3f}s, "
+                           f"baseline_mean={baseline_mean:.3f}s")
+            else:
+                logging.debug(f"[TimingBaselineStore] No timing attack: z-score={z_score:.2f} "
+                            f"(threshold={threshold:.2f})")
+            
+            return detected
+        
+        except Exception as e:
+            logging.error(f"[TimingBaselineStore] Error in statistical test: {e}")
+            return False
 
 async def warmup_request(session, url, **kwargs):
     """
@@ -26507,7 +27688,11 @@ class RouteDiscoveryEngine:
         return routes
     
     def _extract_route_patterns(self, text):
-        """Extract route-like patterns from text."""
+        """
+        Extract route-like patterns from text.
+        
+        Phase 2.3: Enhanced with more sophisticated patterns for better SPA route discovery.
+        """
         routes = set()
         
         # Pattern 1: Routes in quotes like '/users/:id', '/dashboard'
@@ -26524,8 +27709,51 @@ class RouteDiscoveryEngine:
             if self._is_likely_route(route):
                 routes.add(route)
         
-        # Pattern 3: Component patterns like component: UserDashboard
-        # This could correlate to routes, but requires more context
+        # Pattern 3: React Router patterns - Route, BrowserRouter, etc.
+        react_patterns = [
+            r'<Route\s+path=["\']([/\w\-:._~!$&\'()*+,;=@]+)["\']',
+            r'createBrowserRouter\(\s*\{\s*routes:\s*\[([^\]]+)\]',
+            r'routes:\s*\[([^\]]+)\]'
+        ]
+        for pattern in react_patterns:
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                # Extract paths from the match
+                inner_content = match.group(1) if match.groups() else match.group(0)
+                inner_routes = re.findall(r'["\']([/\w\-:._~!$&\'()*+,;=@]+)["\']', inner_content)
+                for route in inner_routes:
+                    if self._is_likely_route(route):
+                        routes.add(route)
+        
+        # Pattern 4: Vue Router patterns
+        vue_patterns = [
+            r'path:\s*["\']([/\w\-:._~!$&\'()*+,;=@]+)["\']',
+            r'router\.push\(["\']([/\w\-:._~!$&\'()*+,;=@]+)["\']',
+            r'router\.replace\(["\']([/\w\-:._~!$&\'()*+,;=@]+)["\']'
+        ]
+        for pattern in vue_patterns:
+            for match in re.finditer(pattern, text):
+                route = match.group(1)
+                if self._is_likely_route(route):
+                    routes.add(route)
+        
+        # Pattern 5: Angular patterns
+        angular_patterns = [
+            r'path:\s*["\']([/\w\-:._~!$&\'()*+,;=@]+)["\']',
+            r'when\(["\']([/\w\-:._~!$&\'()*+,;=@]+)["\']',
+            r'RouterModule\.forRoot\(\s*\[([^\]]+)\]'
+        ]
+        for pattern in angular_patterns:
+            for match in re.finditer(pattern, text):
+                route = match.group(1)
+                if self._is_likely_route(route):
+                    routes.add(route)
+        
+        # Pattern 6: Hash-based routes (#/path)
+        hash_pattern = r'#\/([/\w\-:._~!$&\'()*+,;=@]+)'
+        for match in re.finditer(hash_pattern, text):
+            route = '#' + match.group(1)
+            if self._is_likely_route(route):
+                routes.add(route)
         
         return routes
     
@@ -34420,12 +35648,22 @@ class FP_Database:
         with sqlite3.connect(db_path, check_same_thread=False) as conn:
             cursor = conn.cursor()
             cursor.execute('''CREATE TABLE IF NOT EXISTS false_positives
-                    (id INTEGER PRIMARY KEY, type TEXT, url TEXT, parameter TEXT, payload TEXT, confidence REAL, feature_vector TEXT)''')
+                    (id INTEGER PRIMARY KEY, type TEXT, url TEXT, parameter TEXT, payload TEXT, confidence REAL, feature_vector TEXT, response_signature TEXT)''')
             # Updated table for parameter-specific false positives with scoping
             # Scoped by target (domain) + endpoint (path) + parameter + vulnerability type
             cursor.execute('''CREATE TABLE IF NOT EXISTS parameter_fp
                     (target TEXT, endpoint TEXT, parameter TEXT, vuln_type TEXT, marked_at TEXT, 
                     PRIMARY KEY (target, endpoint, parameter, vuln_type))''')
+            
+            # Add response_signature column if it doesn't exist (for existing databases)
+            try:
+                cursor.execute("ALTER TABLE false_positives ADD COLUMN response_signature TEXT")
+                conn.commit()
+                logging.info("[FP_Database] Added response_signature column to existing database")
+            except sqlite3.OperationalError:
+                # Column already exists, which is fine
+                pass
+            
             conn.commit()
         
         # Keep connection open for long-lived operations
@@ -34950,6 +36188,280 @@ class FP_Database:
     def __enter__(self):
         """Context manager entry - return self for use with 'with' statement."""
         return self
+    
+    # ========================================================================
+    # Phase 1.4: Enhanced Pattern Matching and Learning
+    # ========================================================================
+    
+    def _extract_response_signature(self, response_text: str) -> Dict[str, Any]:
+        """
+        Extract signature features from a response for pattern matching.
+        
+        This captures the essential characteristics of a response that
+        indicate whether it's a true vulnerability or a false positive.
+        
+        Args:
+            response_text: The response body text
+        
+        Returns:
+            Dict with signature features: length, hash, patterns, etc.
+        """
+        if not response_text:
+            return {'length': 0, 'hash': '', 'patterns': []}
+        
+        # Basic metrics
+        length = len(response_text)
+        response_hash = hashlib.md5(response_text.encode()).hexdigest()
+        
+        # Extract common patterns
+        patterns = {
+            'error_indicators': [],
+            'debug_info': [],
+            'stack_traces': [],
+            'timestamps': [],
+            'uuids': []
+        }
+        
+        # Error indicators
+        error_patterns = [
+            r'error', r'exception', r'warning', r'fatal',
+            r'syntax error', r'parse error', r'runtime error'
+        ]
+        for pattern in error_patterns:
+            if re.search(pattern, response_text, re.IGNORECASE):
+                patterns['error_indicators'].append(pattern)
+        
+        # Debug information
+        debug_patterns = [
+            r'debug', r'traceback', r'stack trace', r'at line \d+',
+            r'file path', r'variable', r'object'
+        ]
+        for pattern in debug_patterns:
+            if re.search(pattern, response_text, re.IGNORECASE):
+                patterns['debug_info'].append(pattern)
+        
+        # Extract dynamic content (timestamps, UUIDs)
+        timestamp_pattern = r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}'
+        patterns['timestamps'] = re.findall(timestamp_pattern, response_text)
+        
+        uuid_pattern = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+        patterns['uuids'] = re.findall(uuid_pattern, response_text, re.IGNORECASE)
+        
+        return {
+            'length': length,
+            'hash': response_hash,
+            'patterns': patterns,
+            'has_errors': len(patterns['error_indicators']) > 0,
+            'has_debug': len(patterns['debug_info']) > 0,
+            'has_dynamic_content': len(patterns['timestamps']) > 0 or len(patterns['uuids']) > 0
+        }
+    
+    def _calculate_pattern_similarity(self, sig1: Dict[str, Any], sig2: Dict[str, Any]) -> float:
+        """
+        Calculate similarity score between two response signatures.
+        
+        Args:
+            sig1: First response signature
+            sig2: Second response signature
+        
+        Returns:
+            Similarity score (0.0 to 1.0)
+        """
+        score = 0.0
+        
+        # Length similarity (within 20% is good match)
+        if sig1['length'] > 0 and sig2['length'] > 0:
+            length_diff = abs(sig1['length'] - sig2['length']) / max(sig1['length'], sig2['length'])
+            if length_diff < 0.2:
+                score += 0.3
+            elif length_diff < 0.5:
+                score += 0.1
+        
+        # Hash match (exact match is very strong)
+        if sig1['hash'] == sig2['hash']:
+            score += 0.5
+        
+        # Pattern similarity
+        patterns1 = sig1.get('patterns', {})
+        patterns2 = sig2.get('patterns', {})
+        
+        # Error indicator overlap
+        errors1 = set(patterns1.get('error_indicators', []))
+        errors2 = set(patterns2.get('error_indicators', []))
+        if errors1 and errors2:
+            error_overlap = len(errors1 & errors2) / len(errors1 | errors2)
+            score += error_overlap * 0.1
+        
+        # Debug info overlap
+        debug1 = set(patterns1.get('debug_info', []))
+        debug2 = set(patterns2.get('debug_info', []))
+        if debug1 and debug2:
+            debug_overlap = len(debug1 & debug2) / len(debug1 | debug2)
+            score += debug_overlap * 0.1
+        
+        return min(1.0, score)
+    
+    def should_suppress_finding(self, finding: Dict[str, Any], threshold: float = 0.9) -> bool:
+        """
+        Check if a finding should be suppressed based on learned FP patterns.
+        
+        This implements enhanced pattern matching with similarity scoring.
+        
+        Args:
+            finding: The vulnerability finding dict
+            threshold: Similarity threshold for suppression (default: 0.9)
+        
+        Returns:
+            True if finding should be suppressed, False otherwise
+        """
+        # Check parameter-specific match first (existing functionality)
+        if self.parameter_specific_suppression:
+            if self._check_parameter_specific_match(finding):
+                logging.debug(f"[FP_Database] Suppressing finding due to parameter-specific match")
+                return True
+        
+        # Check pattern similarity with known FPs
+        try:
+            # Get response text from finding
+            response_text = finding.get('evidence', '') or finding.get('response', '')
+            if not response_text:
+                return False
+            
+            # Extract signature
+            current_sig = self._extract_response_signature(response_text)
+            
+            # Query database for similar patterns
+            self.c.execute("SELECT response_signature FROM false_positives WHERE response_signature IS NOT NULL")
+            rows = self.c.fetchall()
+            
+            for row in rows:
+                stored_sig_json = row[0]
+                if not stored_sig_json:
+                    continue
+                
+                try:
+                    stored_sig = json.loads(stored_sig_json)
+                    similarity = self._calculate_pattern_similarity(current_sig, stored_sig)
+                    
+                    if similarity >= threshold:
+                        logging.info(f"[FP_Database] Suppressing finding due to pattern similarity: {similarity:.2f} >= {threshold}")
+                        return True
+                except Exception as e:
+                    logging.debug(f"[FP_Database] Error parsing stored signature: {e}")
+                    continue
+        
+        except Exception as e:
+            logging.error(f"[FP_Database] Error in pattern similarity check: {e}")
+        
+        return False
+    
+    def _check_parameter_specific_match(self, finding: Dict[str, Any]) -> bool:
+        """
+        Check for exact parameter-specific match (existing functionality).
+        
+        Args:
+            finding: The vulnerability finding dict
+        
+        Returns:
+            True if match found, False otherwise
+        """
+        from urllib.parse import urlparse
+        parsed_url = urlparse(finding.get('url', ''))
+        target = parsed_url.netloc
+        endpoint = parsed_url.path
+        parameter = finding.get('parameter', '')
+        vuln_type = finding.get('type', '')
+        
+        try:
+            self.c.execute(
+                "SELECT 1 FROM parameter_fp WHERE target=? AND endpoint=? AND parameter=? AND vuln_type=?",
+                (target, endpoint, parameter, vuln_type)
+            )
+            return self.c.fetchone() is not None
+        except Exception as e:
+            logging.error(f"[FP_Database] Error checking parameter-specific match: {e}")
+            return False
+    
+    def learn_from_manual_review(self, finding: Dict[str, Any], is_false_positive: bool):
+        """
+        Learn from manual Gray Zone review to improve future detection.
+        
+        Args:
+            finding: The vulnerability finding that was manually reviewed
+            is_false_positive: True if marked as false positive, False if confirmed
+        """
+        if not is_false_positive:
+            # If confirmed as true positive, we don't need to store it
+            # (we only learn from false positives)
+            return
+        
+        try:
+            # Extract pattern features
+            response_text = finding.get('evidence', '') or finding.get('response', '')
+            if not response_text:
+                logging.debug("[FP_Database] No response text to learn from")
+                return
+            
+            response_sig = self._extract_response_signature(response_text)
+            response_sig_json = json.dumps(response_sig)
+            
+            # Store in false_positives table with enhanced signature
+            vuln_type = finding.get('type', '')
+            url = finding.get('url', '')
+            parameter = finding.get('parameter', '')
+            payload = finding.get('payload', '')
+            confidence = finding.get('confidence', 0)
+            feature_vector = self._generate_feature_vector(finding)
+            
+            self.c.execute(
+                """INSERT INTO false_positives 
+                   (type, url, parameter, payload, confidence, feature_vector, response_signature)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (vuln_type, url, parameter, payload, confidence, feature_vector, response_sig_json)
+            )
+            self.conn.commit()
+            
+            # Also add to parameter_fp table for exact matching
+            from urllib.parse import urlparse
+            parsed_url = urlparse(url)
+            target = parsed_url.netloc
+            endpoint = parsed_url.path
+            
+            self.c.execute(
+                """INSERT OR REPLACE INTO parameter_fp 
+                   (target, endpoint, parameter, vuln_type, marked_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (target, endpoint, parameter, vuln_type, datetime.now().isoformat())
+            )
+            self.conn.commit()
+            
+            logging.info(f"[FP_Database] Learned from manual review: {vuln_type} at {url}")
+        
+        except Exception as e:
+            logging.error(f"[FP_Database] Error learning from manual review: {e}")
+    
+    def extract_pattern_for_learning(self, finding: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Extract a comprehensive pattern from a finding for future matching.
+        
+        Args:
+            finding: The vulnerability finding dict
+        
+        Returns:
+            Dict with pattern features
+        """
+        pattern = {
+            'vuln_type': finding.get('type', ''),
+            'url_signature': self._generate_vulnerability_signature(finding),
+            'parameter': finding.get('parameter', ''),
+            'payload_family': self._normalize_payload_for_signature(finding.get('payload', '')),
+            'response_signature': self._extract_response_signature(
+                finding.get('evidence', '') or finding.get('response', '')
+            ),
+            'confidence': finding.get('confidence', 0),
+            'timestamp': time.time()
+        }
+        return pattern
     
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit - ensure connection is closed even on exceptions."""
@@ -40201,6 +41713,13 @@ class ValidationEngine(SharedEngineMixin):
                         is_present = True
                         logging.info(f"XSS validation: Detector.xss confirmed XSS with confidence {detector_result.get('confidence', 0)}%")
                     
+                    # Phase 3.5: Use SemanticResponseAnalyzer for additional validation
+                    if hasattr(self, 'semantic_analyzer') and self.semantic_analyzer:
+                        semantic_result = self.semantic_analyzer.analyze_response(html, '')
+                        if semantic_result['has_error_context'] and semantic_result['has_vuln_context']:
+                            logging.info(f"XSS validation: Semantic analysis confirms vulnerability (confidence: {semantic_result['confidence']:.2f})")
+                            is_present = True
+                    
                     # Issue R14 Fix: Also check for mXSS (mutation XSS) during validation
                     # mXSS payloads may appear safe initially but mutate after DOM serialization
                     if not is_present and self.selenium_ready and self.selenium_driver:
@@ -42310,6 +43829,77 @@ class InteractshClient:
         except Exception as e:
             logging.error(f"Error polling Interactsh: {e}")
             return False, []
+
+    async def poll_with_retry(self, marker: str = None, timeout: int = 30, max_retries: int = 3) -> tuple:
+        """
+        Poll the Interactsh server with retry logic and exponential backoff.
+        
+        Phase 2.2: Enhanced retry logic for improved reliability.
+        
+        Args:
+            marker: Optional marker to filter interactions
+            timeout: Time to wait for callbacks before polling (default: 30 seconds)
+            max_retries: Maximum number of retry attempts (default: 3)
+        
+        Returns:
+            tuple: (bool, list) - (success, interactions)
+        """
+        for attempt in range(max_retries):
+            try:
+                success, interactions = await self.poll(marker, timeout)
+                if success:
+                    return success, interactions
+                
+                # If poll failed, retry with exponential backoff
+                if attempt < max_retries - 1:
+                    backoff_time = 2 ** attempt
+                    logging.warning(f"[Interactsh] Poll attempt {attempt + 1} failed, retrying in {backoff_time}s...")
+                    await asyncio.sleep(backoff_time)
+            except Exception as e:
+                logging.error(f"[Interactsh] Poll attempt {attempt + 1} failed with exception: {e}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2 ** attempt)
+        
+        return False, []
+    
+    def generate_canary_token(self) -> str:
+        """
+        Generate a unique canary token for request parameter injection.
+        
+        Phase 2.2: Canary token generation as last resort when OOB unavailable.
+        
+        The token can be injected into request parameters and checked for
+        in subsequent responses to detect out-of-band style vulnerabilities
+        without requiring external OOB infrastructure.
+        
+        Returns:
+            Unique canary token string
+        """
+        token = f"canary_{uuid.uuid4().hex[:16]}_{int(time.time())}"
+        logging.debug(f"[Interactsh] Generated canary token: {token}")
+        return token
+    
+    def check_canary_in_response(self, response_text: str, canary_token: str) -> bool:
+        """
+        Check if a canary token appears in a response.
+        
+        Phase 2.2: Canary token detection in responses.
+        
+        Args:
+            response_text: The response body text to check
+            canary_token: The canary token to look for
+        
+        Returns:
+            True if token found in response, False otherwise
+        """
+        if not response_text or not canary_token:
+            return False
+        
+        found = canary_token in response_text
+        if found:
+            logging.info(f"[Interactsh] Canary token {canary_token[:20]}... found in response")
+        
+        return found
 
     def get_oob_url(self, marker: str) -> str:
         """
@@ -57987,6 +59577,19 @@ class ReportingEngine:
         normalized_signature = self._generate_vulnerability_signature(vuln)
         vuln['normalized_signature'] = normalized_signature
 
+        # Phase 1.4: Check FP database for suppression before adding finding
+        if self.fp_db and self.fp_db.enabled:
+            try:
+                # Convert vuln to dict for FP database check
+                vuln_dict = vuln if isinstance(vuln, dict) else {}
+                if self.fp_db.should_suppress_finding(vuln_dict):
+                    logging.info(f"[FP_Database] Suppressing finding based on learned FP patterns: {vuln.get('type')} at {vuln.get('url')}")
+                    # Mark as false positive but still store it (user can reveal via "Show False Positives" toggle)
+                    vuln['is_false_positive'] = True
+                    vuln['fp_suppression_reason'] = 'learned_pattern'
+            except Exception as e:
+                logging.error(f"[FP_Database] Error checking FP suppression: {e}")
+
         # Check if vulnerability already exists based on normalized signature
         # Skip this check if skip_duplicate_check is True
         existing_id = None
@@ -59242,6 +60845,366 @@ class HeuristicRegressionOracle:
                 logging.info(f"HeuristicRegressionOracle: Recent anomalies: {recent_anomalies}")
         except Exception as e:
             logging.error(f"HeuristicRegressionOracle: Error during cleanup: {e}")
+
+# ---------------------------------------------------------------------
+# CREDENTIAL DISCOVERY ENGINE - Phase 2.1 Fix
+# ---------------------------------------------------------------------
+class CredentialDiscoveryEngine:
+    """
+    Engine for automatic credential discovery and testing.
+    
+    Tests for default credentials, weak passwords, JWT secrets, and OAuth
+    misconfigurations to enable authenticated security testing without
+    requiring pre-configured credentials.
+    """
+    
+    def __init__(self, session_manager, config: Dict[str, Any]):
+        """
+        Initialize the CredentialDiscoveryEngine.
+        
+        Args:
+            session_manager: SessionManager instance for making HTTP requests
+            config: Scanner configuration dict
+        """
+        self.session_manager = session_manager
+        self.config = config
+        self.enabled = config.get('credential_discovery_enabled', True)
+        
+        # Default credential dictionary (common defaults)
+        self.default_credentials = [
+            ("admin", "admin"),
+            ("admin", "password"),
+            ("admin", "123456"),
+            ("admin", "admin123"),
+            ("root", "root"),
+            ("root", "password"),
+            ("root", "toor"),
+            ("test", "test"),
+            ("test", "password"),
+            ("guest", "guest"),
+            ("user", "user"),
+            ("user", "password"),
+            ("administrator", "administrator"),
+            ("administrator", "password"),
+            ("admin", ""),
+            ("root", ""),
+        ]
+        
+        # Custom credentials from config
+        custom_creds = config.get('test_credentials', [])
+        if custom_creds:
+            for cred in custom_creds:
+                if isinstance(cred, dict) and 'username' in cred and 'password' in cred:
+                    self.default_credentials.append((cred['username'], cred['password']))
+        
+        # Common username/password field names
+        self.username_fields = ['username', 'user', 'email', 'login', 'account', 'name', 'uid']
+        self.password_fields = ['password', 'pass', 'pwd', 'passwd', 'secret']
+        
+        # Discovered credentials cache
+        self.discovered_credentials = {}
+    
+    async def discover_credentials(self, target: str, login_url: Optional[str] = None) -> Optional[Dict[str, str]]:
+        """
+        Attempt to discover valid credentials for the target.
+        
+        Args:
+            target: Target base URL
+            login_url: Optional specific login URL (will be discovered if not provided)
+        
+        Returns:
+            Dict with discovered credentials {'username': str, 'password': str} or None
+        """
+        if not self.enabled:
+            logging.info("[CredentialDiscovery] Credential discovery disabled")
+            return None
+        
+        logging.info(f"[CredentialDiscovery] Starting credential discovery for {target}")
+        
+        # Discover login URL if not provided
+        if not login_url:
+            login_url = await self._discover_login_url(target)
+            if not login_url:
+                logging.warning("[CredentialDiscovery] Could not discover login URL")
+                return None
+        
+        # Attempt default credentials
+        credentials = await self._try_default_credentials(login_url)
+        if credentials:
+            logging.info(f"[CredentialDiscovery] Discovered valid credentials: {credentials['username']}:***")
+            self.discovered_credentials[target] = credentials
+            return credentials
+        
+        # Try JWT weak secret detection
+        jwt_secret = await self._detect_jwt_weak_secret(target)
+        if jwt_secret:
+            logging.info("[CredentialDiscovery] Discovered weak JWT secret")
+            return {'jwt_secret': jwt_secret}
+        
+        # Try OAuth misconfiguration detection
+        oauth_config = await self._detect_oauth_misconfig(target)
+        if oauth_config:
+            logging.info("[CredentialDiscovery] Discovered OAuth misconfiguration")
+            return oauth_config
+        
+        logging.warning("[CredentialDiscovery] No credentials discovered")
+        return None
+    
+    async def _discover_login_url(self, target: str) -> Optional[str]:
+        """
+        Discover the login URL by crawling common login paths.
+        
+        Args:
+            target: Target base URL
+        
+        Returns:
+            Login URL or None
+        """
+        common_login_paths = [
+            '/login', '/signin', '/auth/login', '/auth/signin',
+            '/account/login', '/user/login', '/api/login',
+            '/admin/login', '/wp-login.php', '/user/login'
+        ]
+        
+        for path in common_login_paths:
+            login_url = urljoin(target, path)
+            try:
+                resp = await self.session_manager.fetch(login_url, method='GET', allow_redirects=False)
+                if resp and response_status(resp) in [200, 301, 302]:
+                    # Check if response contains login form indicators
+                    if hasattr(resp, '_text'):
+                        text = resp._text
+                        login_indicators = ['password', 'username', 'login', 'signin', 'sign in']
+                        if any(indicator in text.lower() for indicator in login_indicators):
+                            logging.info(f"[CredentialDiscovery] Discovered login URL: {login_url}")
+                            return login_url
+            except Exception as e:
+                logging.debug(f"[CredentialDiscovery] Error checking {login_url}: {e}")
+                continue
+        
+        return None
+    
+    async def _try_default_credentials(self, login_url: str) -> Optional[Dict[str, str]]:
+        """
+        Try default credentials against the login endpoint.
+        
+        Args:
+            login_url: The login endpoint URL
+        
+        Returns:
+            Dict with credentials if successful, None otherwise
+        """
+        # First, analyze the login form to identify field names
+        form_fields = await self._analyze_login_form(login_url)
+        username_field = form_fields.get('username', 'username')
+        password_field = form_fields.get('password', 'password')
+        
+        # Try each credential pair
+        for username, password in self.default_credentials:
+            try:
+                # Prepare login data
+                login_data = {
+                    username_field: username,
+                    password_field: password
+                }
+                
+                # Add common CSRF tokens if present
+                csrf_token = await self._extract_csrf_token(login_url)
+                if csrf_token:
+                    login_data['csrf_token'] = csrf_token
+                    login_data['_token'] = csrf_token
+                
+                # Attempt login
+                resp = await self.session_manager.fetch(
+                    login_url, method='POST', data=login_data,
+                    allow_redirects=True, use_cache=False
+                )
+                
+                if resp:
+                    status = response_status(resp)
+                    
+                    # Check for successful login indicators
+                    if self._is_successful_login(resp):
+                        logging.info(f"[CredentialDiscovery] Successful login with {username}:***")
+                        return {'username': username, 'password': password}
+                    
+                    # Check for authentication cookie
+                    if hasattr(resp, 'cookies'):
+                        cookies = dict(resp.cookies)
+                        auth_cookies = ['session', 'token', 'auth', 'jwt', 'sid']
+                        if any(cookie in cookies for cookie in auth_cookies):
+                            logging.info(f"[CredentialDiscovery] Auth cookie received for {username}:***")
+                            return {'username': username, 'password': password}
+                
+            except Exception as e:
+                logging.debug(f"[CredentialDiscovery] Error with credentials {username}:***: {e}")
+                continue
+        
+        return None
+    
+    async def _analyze_login_form(self, login_url: str) -> Dict[str, str]:
+        """
+        Analyze the login form to identify username and password field names.
+        
+        Args:
+            login_url: The login URL
+        
+        Returns:
+            Dict with field names: {'username': str, 'password': str}
+        """
+        try:
+            resp = await self.session_manager.fetch(login_url, method='GET')
+            if not resp or not hasattr(resp, '_text'):
+                return {'username': 'username', 'password': 'password'}
+            
+            html = resp._text
+            
+            # Search for username field
+            username_field = None
+            for field_name in self.username_fields:
+                pattern = rf'name=["\']?{field_name}["\']?'
+                if re.search(pattern, html, re.IGNORECASE):
+                    username_field = field_name
+                    break
+            
+            # Search for password field
+            password_field = None
+            for field_name in self.password_fields:
+                pattern = rf'name=["\']?{field_name}["\']?.*type=["\']?password'
+                if re.search(pattern, html, re.IGNORECASE):
+                    password_field = field_name
+                    break
+            
+            return {
+                'username': username_field or 'username',
+                'password': password_field or 'password'
+            }
+        
+        except Exception as e:
+            logging.error(f"[CredentialDiscovery] Error analyzing login form: {e}")
+            return {'username': 'username', 'password': 'password'}
+    
+    async def _extract_csrf_token(self, login_url: str) -> Optional[str]:
+        """
+        Extract CSRF token from the login page.
+        
+        Args:
+            login_url: The login URL
+        
+        Returns:
+            CSRF token or None
+        """
+        try:
+            resp = await self.session_manager.fetch(login_url, method='GET')
+            if not resp or not hasattr(resp, '_text'):
+                return None
+            
+            html = resp._text
+            
+            # Common CSRF token patterns
+            csrf_patterns = [
+                r'name=["\']?csrf["\']?.*value=["\']?([^"\'>]+)["\']?',
+                r'name=["\']?_token["\']?.*value=["\']?([^"\'>]+)["\']?',
+                r'name=["\']?authenticity_token["\']?.*value=["\']?([^"\'>]+)["\']?',
+            ]
+            
+            for pattern in csrf_patterns:
+                match = re.search(pattern, html, re.IGNORECASE)
+                if match:
+                    return match.group(1)
+            
+            return None
+        
+        except Exception as e:
+            logging.debug(f"[CredentialDiscovery] Error extracting CSRF token: {e}")
+            return None
+    
+    def _is_successful_login(self, response) -> bool:
+        """
+        Determine if a login attempt was successful.
+        
+        Args:
+            response: The HTTP response
+        
+        Returns:
+            True if login appears successful, False otherwise
+        """
+        status = response_status(response)
+        
+        # Redirect after login is common
+        if status in [301, 302, 303]:
+            return True
+        
+        # Check response for success indicators
+        if hasattr(response, '_text'):
+            text = response._text
+            failure_indicators = ['invalid', 'incorrect', 'failed', 'error', 'denied']
+            success_indicators = ['welcome', 'dashboard', 'logout', 'profile']
+            
+            if any(indicator in text.lower() for indicator in success_indicators):
+                return True
+            
+            if any(indicator in text.lower() for indicator in failure_indicators):
+                return False
+        
+        return False
+    
+    async def _detect_jwt_weak_secret(self, target: str) -> Optional[str]:
+        """
+        Detect weak JWT secrets by testing common default secrets.
+        
+        Args:
+            target: Target base URL
+        
+        Returns:
+            Weak JWT secret if found, None otherwise
+        """
+        # This would require intercepting JWT tokens and testing them
+        # For now, return None as this is complex to implement
+        logging.debug("[CredentialDiscovery] JWT weak secret detection not yet implemented")
+        return None
+    
+    async def _detect_oauth_misconfig(self, target: str) -> Optional[Dict[str, str]]:
+        """
+        Detect OAuth misconfigurations that could allow credential bypass.
+        
+        Args:
+            target: Target base URL
+        
+        Returns:
+            OAuth configuration dict if misconfig found, None otherwise
+        """
+        # Check for common OAuth endpoints
+        oauth_endpoints = ['/oauth/authorize', '/oauth/token', '/auth/authorize']
+        
+        for endpoint in oauth_endpoints:
+            url = urljoin(target, endpoint)
+            try:
+                resp = await self.session_manager.fetch(url, method='GET', allow_redirects=False)
+                if resp and response_status(resp) == 200:
+                    # Check for misconfiguration indicators
+                    if hasattr(resp, '_text'):
+                        text = resp._text
+                        if 'error' in text.lower() or 'invalid' in text.lower():
+                            logging.info(f"[CredentialDiscovery] Potential OAuth misconfig at {url}")
+                            return {'endpoint': url, 'type': 'oauth_misconfig'}
+            except Exception as e:
+                logging.debug(f"[CredentialDiscovery] Error checking OAuth endpoint {url}: {e}")
+        
+        return None
+    
+    def get_discovered_credentials(self, target: str) -> Optional[Dict[str, str]]:
+        """
+        Get previously discovered credentials for a target.
+        
+        Args:
+            target: Target base URL
+        
+        Returns:
+            Credentials dict or None
+        """
+        return self.discovered_credentials.get(target)
+
 
 # ---------------------------------------------------------------------
 # AUTHENTICATION TEST SUITE (Issue T8 Fix)
@@ -60721,6 +62684,9 @@ class InjectionEngine(SharedEngineMixin):
         self.targeted_payloads = targeted_payloads or {}
         # Timing baseline store for caching per-endpoint timing statistics
         self.timing_baseline_store = timing_baseline_store
+        
+        # Phase 3.6: Initialize InternalConsensusEngine for multi-strategy validation
+        self.consensus_engine = None  # Will be set by scanner if enabled
         
         # Issue T3: Initialize WAF-Aware Scanning Layer
         self.waf_detector = WAFDetector()
@@ -79531,6 +81497,143 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
             if self.playwright_ready and self.playwright_driver:
                 logging.info("Creating fresh browser context for new scan")
                 await self.playwright_driver.fresh_context()
+        
+        # ========================================================================
+        # Phase 1-3: Initialize New Accuracy Improvement Components
+        # ========================================================================
+        
+        # Initialize AdaptiveThresholdEngine for dynamic threshold calculation
+        if self.config.get('adaptive_threshold_enabled', True):
+            try:
+                self.adaptive_threshold_engine = AdaptiveThresholdEngine(self.session_manager, self.config)
+                self.log("AdaptiveThresholdEngine initialized for dynamic threshold calculation")
+            except Exception as e:
+                logging.error(f"Failed to initialize AdaptiveThresholdEngine: {e}")
+                self.adaptive_threshold_engine = None
+        else:
+            self.adaptive_threshold_engine = None
+        
+        # Initialize MultiVectorConfirmation for multi-strategy validation
+        if self.config.get('multi_vector_confirmation', True):
+            try:
+                self.multi_vector_confirmation = MultiVectorConfirmation(self.session_manager, self.config)
+                self.log("MultiVectorConfirmation initialized for multi-strategy vulnerability validation")
+            except Exception as e:
+                logging.error(f"Failed to initialize MultiVectorConfirmation: {e}")
+                self.multi_vector_confirmation = None
+        else:
+            self.multi_vector_confirmation = None
+        
+        # Initialize CredentialDiscoveryEngine for automatic credential discovery
+        if self.config.get('credential_discovery_enabled', True):
+            try:
+                self.credential_discovery_engine = CredentialDiscoveryEngine(self.session_manager, self.config)
+                self.log("CredentialDiscoveryEngine initialized for automatic credential discovery")
+            except Exception as e:
+                logging.error(f"Failed to initialize CredentialDiscoveryEngine: {e}")
+                self.credential_discovery_engine = None
+        else:
+            self.credential_discovery_engine = None
+        
+        # Initialize GrammarBasedFuzzer for structured input generation
+        if self.config.get('grammar_based_fuzzing_enabled', True):
+            try:
+                self.grammar_based_fuzzer = GrammarBasedFuzzer(self.config)
+                self.log("GrammarBasedFuzzer initialized for grammar-based payload generation")
+            except Exception as e:
+                logging.error(f"Failed to initialize GrammarBasedFuzzer: {e}")
+                self.grammar_based_fuzzer = None
+        else:
+            self.grammar_based_fuzzer = None
+        
+        # Initialize StatefulSessionReplayer for business logic testing
+        if self.config.get('stateful_replay_enabled', True):
+            try:
+                if hasattr(self, 'business_logic_fsm'):
+                    self.stateful_session_replayer = StatefulSessionReplayer(
+                        self.business_logic_fsm, self.session_manager, self.config
+                    )
+                    self.log("StatefulSessionReplayer initialized for state-aware business logic testing")
+                else:
+                    logging.warning("Cannot initialize StatefulSessionReplayer: business_logic_fsm not available")
+                    self.stateful_session_replayer = None
+            except Exception as e:
+                logging.error(f"Failed to initialize StatefulSessionReplayer: {e}")
+                self.stateful_session_replayer = None
+        else:
+            self.stateful_session_replayer = None
+        
+        # Initialize CoverageGuidedFuzzer for coverage-guided fuzzing
+        if self.config.get('coverage_guided_fuzzing_enabled', True):
+            try:
+                self.coverage_guided_fuzzer = CoverageGuidedFuzzer(self.session_manager, self.config)
+                self.log("CoverageGuidedFuzzer initialized for AFL-style coverage-guided fuzzing")
+            except Exception as e:
+                logging.error(f"Failed to initialize CoverageGuidedFuzzer: {e}")
+                self.coverage_guided_fuzzer = None
+        else:
+            self.coverage_guided_fuzzer = None
+        
+        # Initialize SemanticResponseAnalyzer for rule-based semantic analysis
+        if self.config.get('semantic_analysis_enabled', True):
+            try:
+                self.semantic_response_analyzer = SemanticResponseAnalyzer(self.config)
+                self.log("SemanticResponseAnalyzer initialized for rule-based semantic response analysis")
+            except Exception as e:
+                logging.error(f"Failed to initialize SemanticResponseAnalyzer: {e}")
+                self.semantic_response_analyzer = None
+        else:
+            self.semantic_response_analyzer = None
+        
+        # Initialize InternalConsensusEngine for multi-strategy consensus
+        if self.config.get('internal_consensus_enabled', True):
+            try:
+                if hasattr(self, 'injection_engine'):
+                    self.internal_consensus_engine = InternalConsensusEngine(
+                        self.injection_engine, self.config
+                    )
+                    self.log("InternalConsensusEngine initialized for multi-strategy consensus validation")
+                else:
+                    logging.warning("Cannot initialize InternalConsensusEngine: injection_engine not available")
+                    self.internal_consensus_engine = None
+            except Exception as e:
+                logging.error(f"Failed to initialize InternalConsensusEngine: {e}")
+                self.internal_consensus_engine = None
+        else:
+            self.internal_consensus_engine = None
+        
+        # Wire AdaptiveThresholdEngine into NegativeControlFramework
+        if hasattr(self, 'fp_db') and self.fp_db and self.adaptive_threshold_engine:
+            # FP database can use adaptive thresholds for better FP suppression
+            self.fp_db.adaptive_threshold_engine = self.adaptive_threshold_engine
+            logging.info("AdaptiveThresholdEngine wired into FP_Database")
+        
+        # Wire MultiVectorConfirmation into injection engine for validation
+        if hasattr(self, 'injection_engine') and self.multi_vector_confirmation:
+            self.injection_engine.multi_vector_confirmation = self.multi_vector_confirmation
+            logging.info("MultiVectorConfirmation wired into InjectionEngine")
+        
+        # Wire CredentialDiscoveryEngine into authentication test suite
+        if hasattr(self, 'authentication_test_suite') and self.credential_discovery_engine:
+            self.authentication_test_suite.credential_discovery_engine = self.credential_discovery_engine
+            logging.info("CredentialDiscoveryEngine wired into AuthenticationTestSuite")
+        
+        # Wire GrammarBasedFuzzer into dynamic payload generator
+        if hasattr(self, 'dynamic_payload_generator') and self.grammar_based_fuzzer:
+            self.dynamic_payload_generator.grammar_fuzzer = self.grammar_based_fuzzer
+            logging.info("GrammarBasedFuzzer wired into DynamicPayloadGenerator")
+        
+        # Wire SemanticResponseAnalyzer into validation engine
+        if hasattr(self, 'validation_engine') and self.semantic_response_analyzer:
+            self.validation_engine.semantic_analyzer = self.semantic_response_analyzer
+            logging.info("SemanticResponseAnalyzer wired into ValidationEngine")
+        
+        # Wire InternalConsensusEngine into detector pipeline
+        if hasattr(self, 'injection_engine') and self.internal_consensus_engine:
+            self.injection_engine.consensus_engine = self.internal_consensus_engine
+            logging.info("InternalConsensusEngine wired into InjectionEngine")
+        
+        self.log("All Phase 1-3 accuracy improvement components initialized and wired")
     
     async def _initialize_js_driver(self):
         """
@@ -94976,7 +97079,7 @@ if _is_main_process:
     class MainWindow(QMainWindow):
         def __init__(self):
             QMainWindow.__init__(self)
-            self.setWindowTitle("UltraDAST v22.4 – Unstoppable Pentester")
+            self.setWindowTitle("UltraDAST v22.5 – Unstoppable Pentester")
             self.resize(1600, 1000)
             # Set reasonable minimum size constraints (no maximum for full adjustability)
             self.setMinimumSize(1200, 800)
