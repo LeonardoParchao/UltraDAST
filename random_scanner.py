@@ -1906,6 +1906,11 @@ class HTTP2Client:
                 stream_id = self.stream_counter
                 self.stream_priorities[stream_id] = priority
 
+            # Remove Content-Length from headers to avoid conflicts with automatic calculation
+            # httpx/aiohttp will calculate it automatically based on the body
+            if headers:
+                headers = {k: v for k, v in headers.items() if k.lower() != 'content-length'}
+
             if self.use_httpx and host not in self.http2_fallback_hosts:
                 # Use httpx for actual HTTP/2 support
                 try:
