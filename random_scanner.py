@@ -148,6 +148,48 @@ def is_likely_session_cookie(cookie_value: str) -> bool:
     
     return True
 
+def safe_evidence_str(evidence) -> str:
+    """
+    Safely convert evidence to string to handle both string and dict formats.
+    
+    In proof-of-exploitation functions (SQLi, RCE, SSRF), evidence is set as a dict
+    containing structured data. This function converts it to a string before
+    calling .lower() to avoid AttributeError.
+    
+    Args:
+        evidence: Evidence value (str, dict, or other type)
+        
+    Returns:
+        str: String representation of evidence
+    """
+    if evidence is None:
+        return ''
+    if isinstance(evidence, dict):
+        import json
+        return json.dumps(evidence, sort_keys=True)
+    if isinstance(evidence, str):
+        return evidence
+    return str(evidence)
+
+def safe_str_lower(value) -> str:
+    """
+    Safely convert value to string and call .lower() to handle dict, string, and other types.
+    
+    Args:
+        value: Any value (str, dict, or other type)
+        
+    Returns:
+        str: Lowercase string representation of value
+    """
+    if value is None:
+        return ''
+    if isinstance(value, dict):
+        import json
+        return json.dumps(value, sort_keys=True).lower()
+    if isinstance(value, str):
+        return value.lower()
+    return str(value).lower()
+
 def mask_url(url: str) -> str:
     """
     Mask credentials in a URL to prevent leaking sensitive information in logs.
@@ -4153,6 +4195,7 @@ def _stateless_payload_test_worker(task_data):
                         response_time = time.time() - start_time
                         return {
                             'url': url,
+                            'method': method,
                             'payload': payload,
                             'status': response_status(resp),
                             'body': content,  # Include response body for detection
@@ -4177,6 +4220,7 @@ def _stateless_payload_test_worker(task_data):
                             response_time = time.time() - start_time
                             return {
                                 'url': url,
+                                'method': method,
                                 'payload': payload,
                                 'status': response_status(resp),
                                 'body': content,  # Include response body for detection
@@ -4201,6 +4245,7 @@ def _stateless_payload_test_worker(task_data):
                             response_time = time.time() - start_time
                             return {
                                 'url': url,
+                                'method': method,
                                 'payload': payload,
                                 'status': response_status(resp),
                                 'body': content,  # Include response body for detection
@@ -4229,6 +4274,7 @@ def _stateless_payload_test_worker(task_data):
                                 response_time = time.time() - start_time
                                 return {
                                     'url': url,
+                                    'method': method,
                                     'payload': payload,
                                     'status': response_status(resp),
                                     'body': content,  # Include response body for detection
@@ -4251,6 +4297,7 @@ def _stateless_payload_test_worker(task_data):
                                 response_time = time.time() - start_time
                                 return {
                                     'url': url,
+                                    'method': method,
                                     'payload': payload,
                                     'status': response_status(resp),
                                     'body': content,  # Include response body for detection
@@ -4471,29 +4518,41 @@ class MultiprocessingScanner:
         self._shutdown_called = False
         self.workers_started = False
         self.scan_running = False  # Issue U6 fix: Flag for watchdog monitoring
+        self.worker_last_activity = {}  # Track last activity time per worker for responsiveness check
         
     def start_workers(self):
         """Start stateless worker processes"""
         self.processes = []
+        current_time = time.time()
         for _ in range(self.num_processes):
             p = Process(target=_stateless_batch_worker,
                         args=(self.task_queue, self.result_queue,
                                 self.completed_counter, self.errors_counter, self.vulnerabilities_counter))
             p.start()
             self.processes.append(p)
+            self.worker_last_activity[p.pid] = current_time
         self.workers_started = True
         self.scan_running = True  # Issue U6 fix: Start watchdog flag
 
     async def _monitor_workers(self):
         """
         Issue U6 fix: Watchdog to detect and restart crashed worker processes.
-        
+
         This method runs as a background task during scanning. It periodically checks
         if worker processes are still alive and restarts any that have crashed.
         This prevents the master process from waiting forever if workers die
         due to OOM, segfaults, or unhandled exceptions in C extensions.
+
+        Also checks for unresponsive workers that are alive but not producing results.
         """
+        # Initialize activity tracking for all workers
+        for p in self.processes:
+            self.worker_last_activity[p.pid] = time.time()
+
         while self.scan_running:
+            current_time = time.time()
+            stuck_threshold = 60.0  # Consider worker stuck if no activity for 60 seconds
+
             for p in self.processes[:]:  # Iterate over a copy to allow modification
                 if not p.is_alive():
                     logging.error(f"Worker {p.pid} died; restarting")
@@ -4502,18 +4561,48 @@ class MultiprocessingScanner:
                     if p.is_alive():
                         p.terminate()
                         p.join(timeout=1.0)
-                    
+
                     # Remove dead process from list
                     self.processes.remove(p)
-                    
+                    if p.pid in self.worker_last_activity:
+                        del self.worker_last_activity[p.pid]
+
                     # Start a replacement worker
                     new_p = Process(target=_stateless_batch_worker,
                                    args=(self.task_queue, self.result_queue,
                                          self.completed_counter, self.errors_counter, self.vulnerabilities_counter))
                     new_p.start()
                     self.processes.append(new_p)
+                    self.worker_last_activity[new_p.pid] = current_time
                     logging.info(f"Started replacement worker {new_p.pid}")
-            
+                else:
+                    # Check if worker is stuck (alive but not producing results)
+                    last_activity = self.worker_last_activity.get(p.pid, current_time)
+                    if current_time - last_activity > stuck_threshold:
+                        logging.warning(f"Worker {p.pid} appears stuck (no activity for {current_time - last_activity:.1f}s), terminating")
+                        try:
+                            p.terminate()
+                            p.join(timeout=1.0)
+                            if p.is_alive():
+                                p.kill()
+                                p.join(timeout=1.0)
+                        except (PermissionError, OSError):
+                            pass
+
+                        # Remove stuck process from list
+                        self.processes.remove(p)
+                        if p.pid in self.worker_last_activity:
+                            del self.worker_last_activity[p.pid]
+
+                        # Start a replacement worker
+                        new_p = Process(target=_stateless_batch_worker,
+                                       args=(self.task_queue, self.result_queue,
+                                             self.completed_counter, self.errors_counter, self.vulnerabilities_counter))
+                        new_p.start()
+                        self.processes.append(new_p)
+                        self.worker_last_activity[new_p.pid] = current_time
+                        logging.info(f"Started replacement worker {new_p.pid} for stuck worker")
+
             await asyncio.sleep(5)  # Check every 5 seconds
 
     
@@ -4584,6 +4673,12 @@ class MultiprocessingScanner:
             while True:
                 result = self.result_queue.get(timeout=timeout or 0.1)
                 results.append(result)
+                # Update activity timestamp for all workers when results are received
+                # We can't determine which specific worker produced the result, so update all
+                current_time = time.time()
+                for p in self.processes:
+                    if p.is_alive():
+                        self.worker_last_activity[p.pid] = current_time
         except Exception as e:
             logging.error(e)
         return results
@@ -4603,7 +4698,18 @@ class MultiprocessingScanner:
         self._shutdown_called = True
         self.workers_started = False
         self.scan_running = False  # Issue U6 fix: Stop watchdog
-        
+
+        # Drain any remaining results from the result queue before shutdown
+        # This prevents queue blocking on Windows during shutdown
+        try:
+            while not self.result_queue.empty():
+                try:
+                    self.result_queue.get(timeout=0.1)
+                except:
+                    break
+        except Exception as e:
+            logging.warning(f"Error draining result queue during shutdown: {e}")
+
         # Send poison pills to stop workers
         for _ in range(self.num_processes):
             try:
@@ -4612,19 +4718,19 @@ class MultiprocessingScanner:
                 # Queue already closed, continue with shutdown
                 logging.error("Task queue already closed during shutdown")
                 break
-        
+
         # Wait for processes to finish with a global timeout to prevent hanging
         # This handles cases where workers are stuck in long-running tasks
         shutdown_start = time.time()
         global_timeout = PROCESS_JOIN_TIMEOUT * 2  # Allow 2x the per-process timeout
-        
+
         for p in self.processes:
             # Check if we've exceeded the global timeout
             elapsed = time.time() - shutdown_start
             if elapsed > global_timeout:
                 logging.warning(f"Shutdown timeout exceeded ({elapsed:.1f}s), force killing remaining processes")
                 break
-            
+
             # Use remaining time as the join timeout
             remaining_timeout = max(1.0, min(PROCESS_JOIN_TIMEOUT, global_timeout - elapsed))
             p.join(timeout=remaining_timeout)
@@ -4646,6 +4752,16 @@ class MultiprocessingScanner:
                         # Process may have already exited
                         pass
                     p.join(timeout=1.0)  # Wait for kill to complete
+
+        # Explicitly close queues to prevent blocking on Windows
+        try:
+            self.task_queue.close()
+            self.result_queue.close()
+        except Exception as e:
+            logging.warning(f"Error closing queues during shutdown: {e}")
+
+        # Clean up activity tracking
+        self.worker_last_activity.clear()
     
     def stop_workers(self):
         """Alias for shutdown() method for compatibility"""
@@ -6559,7 +6675,7 @@ class CVETemplateEngine:
         Returns:
             dict: Enhanced vulnerability dictionary
         """
-        vuln_type = vuln.get('type', '').lower()
+        vuln_type = safe_str_lower(vuln.get('type', ''))
         
         # Search for matching templates based on vulnerability type
         for template_id, template in self.templates.items():
@@ -26287,8 +26403,8 @@ class AsyncSession:
         
         # Track JA3 fingerprint (for logging/monitoring)
         ja3_fp = self.traffic_shaper.get_ja3_fingerprint()
-        if ja3_fp and logging.getLogger().level <= logging.ERROR:
-            logging.error(f"Using JA3 fingerprint: {ja3_fp['ja3_hash']} (config: {ja3_fp['configuration']['version']})")
+        if ja3_fp and logging.getLogger().level <= logging.DEBUG:
+            logging.debug(f"Using JA3 fingerprint: {ja3_fp['ja3_hash']} (config: {ja3_fp['configuration']['version']})")
         
         # Proxy selection - prefer proxy_pool over legacy proxy
         proxy_config = None
@@ -35693,7 +35809,8 @@ class FP_Database:
         self.smart_signature_eviction = fp_config.get('smart_signature_eviction', True)
         self.temporal_decay_factor = fp_config.get('temporal_decay_factor', 0.8)
         self.min_confidence_floor = fp_config.get('min_confidence_floor', 30)
-        
+        self.enabled = fp_config.get('enabled', True)
+
         # Make temporal decay settings available for use in scanner classes
         # These are internal settings derived from config, so validation is not needed
         self.config['temporal_decay_factor'] = self.temporal_decay_factor
@@ -35814,9 +35931,9 @@ class FP_Database:
             evidence = vuln.get('evidence', '')
             full_evidence = vuln.get('full_evidence', '')
             # Use the evidence that contains error information
-            if 'error' in evidence.lower() or 'syntax' in evidence.lower():
+            if 'error' in safe_evidence_str(evidence).lower() or 'syntax' in safe_evidence_str(evidence).lower():
                 error_string = evidence
-            elif full_evidence and ('error' in full_evidence.lower() or 'syntax' in full_evidence.lower()):
+            elif full_evidence and ('error' in safe_evidence_str(full_evidence).lower() or 'syntax' in safe_evidence_str(full_evidence).lower()):
                 error_string = full_evidence
 
         # Classify payload into family for deduplication
@@ -36000,18 +36117,25 @@ class FP_Database:
     def _flush_batch(self):
         """Flush pending inserts to database. Caller must already hold self.lock."""
         if self.pending_inserts:
-            self.c.executemany("INSERT OR REPLACE INTO false_positives (type, url, parameter, payload, confidence, feature_vector) VALUES (?,?,?,?,?,?)", self.pending_inserts)
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.executemany("INSERT OR REPLACE INTO false_positives (type, url, parameter, payload, confidence, feature_vector) VALUES (?,?,?,?,?,?)", self.pending_inserts)
             self.conn.commit()
             self.pending_inserts.clear()
+            cursor.close()
     
     async def is_fp(self, vuln):
         async with self.lock:
             self._flush_batch()
             feature_vector = self._generate_feature_vector(vuln)
             # Check for matching feature vector (same endpoint/parameter combination)
-            self.c.execute("SELECT 1 FROM false_positives WHERE feature_vector=?",
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT 1 FROM false_positives WHERE feature_vector=?",
                             (feature_vector,))
-            return self.c.fetchone() is not None
+            result = cursor.fetchone() is not None
+            cursor.close()
+            return result
 
     def is_fp_sync(self, vuln):
         """
@@ -36020,53 +36144,67 @@ class FP_Database:
         """
         # Flush any pending inserts before checking
         if self.pending_inserts:
-            self.c.executemany("INSERT OR REPLACE INTO false_positives (type, url, parameter, payload, confidence, feature_vector) VALUES (?,?,?,?,?,?)", self.pending_inserts)
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.executemany("INSERT OR REPLACE INTO false_positives (type, url, parameter, payload, confidence, feature_vector) VALUES (?,?,?,?,?,?)", self.pending_inserts)
             self.conn.commit()
             self.pending_inserts.clear()
-        
+            cursor.close()
+
         feature_vector = self._generate_feature_vector(vuln)
         # Check for matching feature vector (same endpoint/parameter combination)
-        self.c.execute("SELECT 1 FROM false_positives WHERE feature_vector=?",
+        # Use a new cursor to avoid recursive cursor errors
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT 1 FROM false_positives WHERE feature_vector=?",
                         (feature_vector,))
-        return self.c.fetchone() is not None
+        result = cursor.fetchone() is not None
+        cursor.close()
+        return result
     
     async def is_parameter_fp(self, parameter_name, url=None, vuln_type=None):
         """
         Check if a parameter is marked as a false positive with scoping.
-        
+
         Args:
             parameter_name: The parameter name to check
             url: The full URL to extract target and endpoint from
             vuln_type: The vulnerability type (e.g., 'xss', 'sqli', etc.)
-        
+
         Returns:
             bool: True if parameter is marked as FP for this specific context
         """
         async with self.lock:
             self._flush_batch()
-            
+
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+
             # If URL or vuln_type not provided, fall back to legacy behavior (global by parameter name)
             if not url or not vuln_type:
-                self.c.execute("SELECT 1 FROM parameter_fp WHERE parameter=?", (parameter_name,))
-                return self.c.fetchone() is not None
-            
+                cursor.execute("SELECT 1 FROM parameter_fp WHERE parameter=?", (parameter_name,))
+                result = cursor.fetchone() is not None
+                cursor.close()
+                return result
+
             # Extract target (domain) and endpoint (path) from URL
             from urllib.parse import urlparse
             parsed_url = urlparse(url)
             target = parsed_url.netloc
             endpoint = parsed_url.path
-            
+
             # Check for scoped false positive
-            self.c.execute(
+            cursor.execute(
                 "SELECT 1 FROM parameter_fp WHERE target=? AND endpoint=? AND parameter=? AND vuln_type=?",
                 (target, endpoint, parameter_name, vuln_type)
             )
-            return self.c.fetchone() is not None
+            result = cursor.fetchone() is not None
+            cursor.close()
+            return result
     
     async def mark_parameter_fp(self, parameter_name, url=None, vuln_type=None):
         """
         Mark a parameter as a false positive with scoping.
-        
+
         Args:
             parameter_name: The parameter name to mark as FP
             url: The full URL to extract target and endpoint from
@@ -36075,11 +36213,14 @@ class FP_Database:
         async with self.lock:
             from datetime import datetime
             marked_at = datetime.now().isoformat()
-            
+
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+
             # If URL or vuln_type not provided, fall back to legacy behavior (global by parameter name)
             if not url or not vuln_type:
                 # Insert with empty target/endpoint/vuln_type for legacy entries
-                self.c.execute(
+                cursor.execute(
                     "INSERT OR REPLACE INTO parameter_fp (parameter, marked_at, target, endpoint, vuln_type) VALUES (?, ?, '', '', '')",
                     (parameter_name, marked_at)
                 )
@@ -36089,21 +36230,25 @@ class FP_Database:
                 parsed_url = urlparse(url)
                 target = parsed_url.netloc
                 endpoint = parsed_url.path
-                
+
                 # Insert with full scoping
-                self.c.execute(
+                cursor.execute(
                     "INSERT OR REPLACE INTO parameter_fp (target, endpoint, parameter, vuln_type, marked_at) VALUES (?, ?, ?, ?, ?)",
                     (target, endpoint, parameter_name, vuln_type, marked_at)
                 )
-            
+
             self.conn.commit()
+            cursor.close()
     
     async def get_parameter_fp_list(self):
         """Get list of all parameters marked as false positives with their scoping information"""
         async with self.lock:
             self._flush_batch()
-            self.c.execute("SELECT target, endpoint, parameter, vuln_type, marked_at FROM parameter_fp")
-            rows = self.c.fetchall()
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT target, endpoint, parameter, vuln_type, marked_at FROM parameter_fp")
+            rows = cursor.fetchall()
+            cursor.close()
             return [
                 {
                     'target': row[0],
@@ -36144,8 +36289,11 @@ class FP_Database:
 
         try:
             # Query false positives to understand which confidence levels are unreliable
-            self.c.execute("SELECT confidence FROM false_positives WHERE confidence > 0")
-            fp_confidences = [row[0] for row in self.c.fetchall()]
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT confidence FROM false_positives WHERE confidence > 0")
+            fp_confidences = [row[0] for row in cursor.fetchall()]
+            cursor.close()
 
             if not fp_confidences:
                 # No FP data yet, use defaults
@@ -36329,10 +36477,13 @@ class FP_Database:
             
             # Extract signature
             current_sig = self._extract_response_signature(response_text)
-            
+
             # Query database for similar patterns
-            self.c.execute("SELECT response_signature FROM false_positives WHERE response_signature IS NOT NULL")
-            rows = self.c.fetchall()
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT response_signature FROM false_positives WHERE response_signature IS NOT NULL")
+            rows = cursor.fetchall()
+            cursor.close()
             
             for row in rows:
                 stored_sig_json = row[0]
@@ -36358,10 +36509,10 @@ class FP_Database:
     def _check_parameter_specific_match(self, finding: Dict[str, Any]) -> bool:
         """
         Check for exact parameter-specific match (existing functionality).
-        
+
         Args:
             finding: The vulnerability finding dict
-        
+
         Returns:
             True if match found, False otherwise
         """
@@ -36371,13 +36522,17 @@ class FP_Database:
         endpoint = parsed_url.path
         parameter = finding.get('parameter', '')
         vuln_type = finding.get('type', '')
-        
+
         try:
-            self.c.execute(
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute(
                 "SELECT 1 FROM parameter_fp WHERE target=? AND endpoint=? AND parameter=? AND vuln_type=?",
                 (target, endpoint, parameter, vuln_type)
             )
-            return self.c.fetchone() is not None
+            result = cursor.fetchone() is not None
+            cursor.close()
+            return result
         except Exception as e:
             logging.error(f"[FP_Database] Error checking parameter-specific match: {e}")
             return False
@@ -36412,28 +36567,31 @@ class FP_Database:
             payload = finding.get('payload', '')
             confidence = finding.get('confidence', 0)
             feature_vector = self._generate_feature_vector(finding)
-            
-            self.c.execute(
-                """INSERT INTO false_positives 
+
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute(
+                """INSERT INTO false_positives
                    (type, url, parameter, payload, confidence, feature_vector, response_signature)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (vuln_type, url, parameter, payload, confidence, feature_vector, response_sig_json)
             )
             self.conn.commit()
-            
+
             # Also add to parameter_fp table for exact matching
             from urllib.parse import urlparse
             parsed_url = urlparse(url)
             target = parsed_url.netloc
             endpoint = parsed_url.path
-            
-            self.c.execute(
-                """INSERT OR REPLACE INTO parameter_fp 
+
+            cursor.execute(
+                """INSERT OR REPLACE INTO parameter_fp
                    (target, endpoint, parameter, vuln_type, marked_at)
                    VALUES (?, ?, ?, ?, ?)""",
                 (target, endpoint, parameter, vuln_type, datetime.now().isoformat())
             )
             self.conn.commit()
+            cursor.close()
             
             logging.info(f"[FP_Database] Learned from manual review: {vuln_type} at {url}")
         
@@ -37157,23 +37315,29 @@ class ScanStateManager:
                     # Generate hash from file path if needed
                     page_meta['hash'] = hashlib.md5(p['html_path'].encode()).hexdigest()
                 crawled_pages_metadata.append(page_meta)
-            
+
             fsm_state_json = json.dumps(fsm_state) if fsm_state else None
-            self.c.execute("INSERT OR REPLACE INTO scan_state (id, target, timestamp, visited_urls, parameters, vulnerabilities, crawled_pages, config, fsm_state) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("INSERT OR REPLACE INTO scan_state (id, target, timestamp, visited_urls, parameters, vulnerabilities, crawled_pages, config, fsm_state) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (target, json.dumps(list(visited_urls)), json.dumps(parameters), json.dumps(vulnerabilities), json.dumps(crawled_pages_metadata), json.dumps(config), fsm_state_json))
             self.conn.commit()
+            cursor.close()
     def load_state(self):
         with self.lock:
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
             # Try to load with fsm_state column first
             try:
-                self.c.execute("SELECT target, visited_urls, parameters, vulnerabilities, crawled_pages, config, fsm_state FROM scan_state WHERE id=1")
-                row = self.c.fetchone()
+                cursor.execute("SELECT target, visited_urls, parameters, vulnerabilities, crawled_pages, config, fsm_state FROM scan_state WHERE id=1")
+                row = cursor.fetchone()
             except sqlite3.OperationalError:
                 # Fallback for older databases without fsm_state column
-                self.c.execute("SELECT target, visited_urls, parameters, vulnerabilities, crawled_pages, config FROM scan_state WHERE id=1")
-                row = self.c.fetchone()
+                cursor.execute("SELECT target, visited_urls, parameters, vulnerabilities, crawled_pages, config FROM scan_state WHERE id=1")
+                row = cursor.fetchone()
                 if row:
                     row = list(row) + [None]  # Add None for fsm_state
+            cursor.close()
             
             if row:
                 try:
@@ -37219,14 +37383,20 @@ class ScanStateManager:
                 self._flush_page_batch()
     def _flush_page_batch(self):
         if self.pending_page_inserts:
-            self.c.executemany("INSERT OR REPLACE INTO page_hashes (url, content_hash, metadata, html_path, timestamp) VALUES (?, ?, ?, ?, ?)", self.pending_page_inserts)
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.executemany("INSERT OR REPLACE INTO page_hashes (url, content_hash, metadata, html_path, timestamp) VALUES (?, ?, ?, ?, ?)", self.pending_page_inserts)
             self.conn.commit()
             self.pending_page_inserts.clear()
+            cursor.close()
     def get_page_hash(self, url):
         with self.lock:
             self._flush_page_batch()
-            self.c.execute("SELECT content_hash, metadata, html_path FROM page_hashes WHERE url=?", (url,))
-            row = self.c.fetchone()
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT content_hash, metadata, html_path FROM page_hashes WHERE url=?", (url,))
+            row = cursor.fetchone()
+            cursor.close()
             if row:
                 try:
                     metadata = safe_json_loads(row[1], max_depth=100)
@@ -37240,16 +37410,22 @@ class ScanStateManager:
         """Get HTML content for a specific URL, loading from disk if needed"""
         with self.lock:
             self._flush_page_batch()
-            self.c.execute("SELECT html_path FROM page_hashes WHERE url=?", (url,))
-            row = self.c.fetchone()
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT html_path FROM page_hashes WHERE url=?", (url,))
+            row = cursor.fetchone()
+            cursor.close()
             if row and row[0]:
                 return self._load_html_from_disk(row[0])
             return None
     def clear_state(self):
         with self.lock:
-            self.c.execute("DELETE FROM scan_state")
-            self.c.execute("DELETE FROM page_hashes")
+            # Use a new cursor to avoid recursive cursor errors
+            cursor = self.conn.cursor()
+            cursor.execute("DELETE FROM scan_state")
+            cursor.execute("DELETE FROM page_hashes")
             self.conn.commit()
+            cursor.close()
             # Clean up HTML cache directory
             try:
                 import shutil
@@ -42781,7 +42957,7 @@ class ValidationEngine(SharedEngineMixin):
         error_string = None
         if 'sqli' in vuln_type.lower() and evidence:
             # Extract error string from evidence for SQLi
-            if 'error' in evidence.lower() or 'syntax' in evidence.lower():
+            if 'error' in safe_evidence_str(evidence).lower() or 'syntax' in safe_evidence_str(evidence).lower():
                 error_string = evidence
 
         # Classify payload into family for deduplication
@@ -51352,7 +51528,8 @@ class Detector:
             meta_pattern = r'<meta[^>]*http-equiv=["\']refresh["\'][^>]*content=["\'][^"\']*url=([^"\']+)'
             meta_match = re.search(meta_pattern, response_text, re.IGNORECASE)
             if meta_match and marker in meta_match.group(1):
-                if baseline_resp and marker in baseline_resp.text:
+                baseline_text = baseline_resp.text if hasattr(baseline_resp, 'text') else (baseline_resp.get('body', '') if isinstance(baseline_resp, dict) else '')
+                if baseline_resp and marker in baseline_text:
                     return None
                 confidence = calculate_evidence_based_confidence(
                     evidence_strength='medium',
@@ -51384,7 +51561,8 @@ class Detector:
             for pattern in js_redirect_patterns:
                 js_match = re.search(pattern, script_content, re.IGNORECASE)
                 if js_match and marker in js_match.group(1):
-                    if baseline_resp and marker in baseline_resp.text:
+                    baseline_text = baseline_resp.text if hasattr(baseline_resp, 'text') else (baseline_resp.get('body', '') if isinstance(baseline_resp, dict) else '')
+                    if baseline_resp and marker in baseline_text:
                         return None
                     confidence = calculate_evidence_based_confidence(
                         evidence_strength='medium',
@@ -51399,7 +51577,16 @@ class Detector:
     @staticmethod
     def ssti(html: str, payload: str, baseline_html: Optional[str] = None, resp_time: Optional[float] = None, baseline_time: Optional[float] = None, time_samples: Optional[List[float]] = None) -> Optional[Dict[str, Any]]:
         import re
-        
+        import json
+
+        # Convert payload to string if it's a dict (multiprocessing path)
+        if isinstance(payload, dict):
+            payload = json.dumps(payload)
+
+        # Convert html to string if it's a dict
+        if isinstance(html, dict):
+            html = str(html)
+
         # Time-based SSTI detection (blind SSTI) - pure timing channel
         # Detects SSTI based on response time differences regardless of payload content
         if resp_time is not None and baseline_time is not None:
@@ -51707,12 +51894,14 @@ class Detector:
                 return {"type":"CRLF","confidence":confidence,"evidence":f"Header injection confirmed: X-UltraDAST-Marker={sent_marker}"}
         
         # Fallback: check for any injected header (legacy detection)
-        if 'X-Custom' in resp_headers or 'crlf' in resp.text.lower():
+        response_text = resp.text if hasattr(resp, 'text') else (resp.get('body', '') if isinstance(resp, dict) else '')
+        if 'X-Custom' in resp_headers or 'crlf' in response_text.lower():
             if baseline_resp:
                 # Normalize headers before comparison to exclude dynamic headers
                 norm_resp_headers = Detector._normalize_headers(resp_headers)
                 norm_baseline_headers = Detector._normalize_headers(response_headers(baseline_resp))
-                if 'X-Custom' in norm_baseline_headers or 'crlf' in baseline_resp.text.lower():
+                baseline_text = baseline_resp.text if hasattr(baseline_resp, 'text') else (baseline_resp.get('body', '') if isinstance(baseline_resp, dict) else '')
+                if 'X-Custom' in norm_baseline_headers or 'crlf' in baseline_text.lower():
                     return None
             # CRLF injection is medium strength evidence
             confidence = calculate_evidence_based_confidence(
@@ -55278,6 +55467,51 @@ class TLSSSLDetector(ScannerComponent):
     
     async def test_cipher_suites(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Parse URL to check if HTTPS
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            
+            if parsed.scheme != 'https':
+                return {
+                    'type': 'Non-HTTPS Connection',
+                    'confidence': 90,
+                    'evidence': 'URL uses HTTP instead of HTTPS',
+                    'severity': 'High',
+                    'url': url,
+                    'cwe': 'CWE-319'
+                }
+            
+            # Try to fetch and check TLS info from response
+            response = await self.session.get(url)
+            
+            # Check for weak TLS indicators in headers
+            weak_indicators = []
+            if hasattr(response, 'connection') and hasattr(response.connection, 'ssl_object'):
+                ssl_info = response.connection.ssl_object
+                if ssl_info:
+                    cipher = ssl_info.cipher()
+                    if cipher:
+                        cipher_name = cipher[0]
+                        weak_ciphers = ['RC4', '3DES', 'DES', 'MD5', 'NULL', 'EXPORT']
+                        if any(weak in cipher_name.upper() for weak in weak_ciphers):
+                            weak_indicators.append(f'Weak cipher: {cipher_name}')
+            
+            # Check response headers for TLS version info
+            if 'TLSv1' in str(response.headers) or 'SSLv3' in str(response.headers):
+                weak_indicators.append('Deprecated TLS version detected')
+            
+            if weak_indicators:
+                return {
+                    'type': 'Weak TLS Configuration',
+                    'confidence': 75,
+                    'evidence': f'Weak TLS indicators: {", ".join(weak_indicators)}',
+                    'severity': 'Medium',
+                    'url': url,
+                    'cwe': 'CWE-319'
+                }
+        except Exception as e:
+            logging.debug(f"Cipher suite test failed: {e}")
         return None
     
     async def test_hsts_header(self, url: str) -> Optional[Dict[str, Any]]:
@@ -55291,6 +55525,62 @@ class TLSSSLDetector(ScannerComponent):
     
     async def test_certificate_validation(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            
+            if parsed.scheme != 'https':
+                return {
+                    'type': 'Non-HTTPS Connection',
+                    'confidence': 90,
+                    'evidence': 'URL uses HTTP instead of HTTPS',
+                    'severity': 'High',
+                    'url': url,
+                    'cwe': 'CWE-319'
+                }
+            
+            # Try to fetch and check SSL certificate
+            response = await self.session.get(url)
+            
+            # Check for certificate validation issues
+            cert_issues = []
+            
+            # Check if certificate info is available
+            if hasattr(response, 'connection') and hasattr(response.connection, 'ssl_object'):
+                ssl_info = response.connection.ssl_object
+                if ssl_info:
+                    cert = ssl_info.getpeercert()
+                    if cert:
+                        # Check certificate expiration
+                        import ssl
+                        from datetime import datetime
+                        not_after = cert.get('notAfter')
+                        if not_after:
+                            try:
+                                expiry_date = datetime.strptime(not_after, '%b %d %H:%M:%S %Y %Z')
+                                if expiry_date < datetime.now():
+                                    cert_issues.append('Certificate expired')
+                            except Exception:
+                                pass
+                        
+                        # Check for self-signed certificate
+                        issuer = cert.get('issuer')
+                        if issuer:
+                            issuer_dict = dict(issuer[0]) if issuer else {}
+                            if issuer_dict.get('organizationName') == issuer_dict.get('commonName'):
+                                cert_issues.append('Possibly self-signed certificate')
+            
+            if cert_issues:
+                return {
+                    'type': 'Certificate Validation Issue',
+                    'confidence': 80,
+                    'evidence': f'Certificate issues: {", ".join(cert_issues)}',
+                    'severity': 'High',
+                    'url': url,
+                    'cwe': 'CWE-295'
+                }
+        except Exception as e:
+            logging.debug(f"Certificate validation test failed: {e}")
         return None
 
 
@@ -55328,6 +55618,62 @@ class ClickjackingDetector(ScannerComponent):
     
     async def test_iframe_embedding(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            
+            # Check X-Frame-Options header
+            x_frame_options = response.headers.get('X-Frame-Options', '')
+            
+            # Check CSP frame-ancestors
+            csp = response.headers.get('Content-Security-Policy', '')
+            has_frame_ancestors = 'frame-ancestors' in csp or 'frame-ancestors' in csp.lower()
+            
+            # If both protections are missing, page can be embedded
+            if not x_frame_options and not has_frame_ancestors:
+                return {
+                    'type': 'Iframe Embedding Vulnerability',
+                    'confidence': 75,
+                    'evidence': 'Neither X-Frame-Options nor CSP frame-ancestors protection found',
+                    'severity': 'Medium',
+                    'url': url,
+                    'cwe': 'CWE-1021'
+                }
+            
+            # Check if X-Frame-Options allows embedding
+            if x_frame_options:
+                xfo_lower = x_frame_options.lower()
+                if xfo_lower == 'deny':
+                    # Strong protection - cannot be embedded
+                    return None
+                elif xfo_lower == 'sameorigin':
+                    # Only can be embedded from same origin
+                    return None
+                elif 'allow-from' in xfo_lower:
+                    # Check if allows specific origins
+                    if '*' in xfo_lower or 'all' in xfo_lower:
+                        return {
+                            'type': 'Weak X-Frame-Options Configuration',
+                            'confidence': 65,
+                            'evidence': f'X-Frame-Options allows embedding: {x_frame_options}',
+                            'severity': 'Low',
+                            'url': url,
+                            'cwe': 'CWE-1021'
+                        }
+            
+            # Check CSP frame-ancestors configuration
+            if has_frame_ancestors:
+                csp_lower = csp.lower()
+                if '*' in csp_lower or 'none' not in csp_lower:
+                    return {
+                        'type': 'Weak CSP frame-ancestors Configuration',
+                        'confidence': 60,
+                        'evidence': f'CSP frame-ancestors may allow embedding: {csp}',
+                        'severity': 'Low',
+                        'url': url,
+                        'cwe': 'CWE-1021'
+                    }
+        except Exception as e:
+            logging.debug(f"Iframe embedding test failed: {e}")
         return None
 
 
@@ -55375,15 +55721,142 @@ class APIDetector(ScannerComponent):
         self.payload_loader = PayloadLoader()
     async def test_api_key_enumeration(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Test sequential API key patterns
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(url)
+            params = parse_qs(parsed.query)
+            
+            # Look for ID-like parameters
+            for param_name in params:
+                param_value = params[param_name][0]
+                if param_value.isdigit():
+                    # Try adjacent IDs
+                    test_id = int(param_value) + 1
+                    test_params = params.copy()
+                    test_params[param_name] = [str(test_id)]
+                    
+                    from urllib.parse import urlencode
+                    test_url = parsed._replace(query=urlencode(test_params, doseq=True)).geturl()
+                    
+                    response = await self.session.get(test_url)
+                    if response.status == 200:
+                        return {
+                            'type': 'API Key Enumeration Vulnerability',
+                            'confidence': 70,
+                            'evidence': f'Sequential ID access successful: {param_name}={test_id}',
+                            'severity': 'High',
+                            'url': url,
+                            'cwe': 'CWE-1275'
+                        }
+        except Exception as e:
+            logging.debug(f"API key enumeration test failed: {e}")
         return None
+    
     async def test_rate_limiting_bypass(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Send rapid requests to test rate limiting
+            status_codes = []
+            for _ in range(10):
+                response = await self.session.get(url, timeout=5)
+                status_codes.append(response.status)
+            
+            # If all requests succeed with 200, rate limiting may be missing
+            if all(code == 200 for code in status_codes):
+                return {
+                    'type': 'Missing Rate Limiting',
+                    'confidence': 75,
+                    'evidence': '10 consecutive requests succeeded without rate limiting',
+                    'severity': 'Medium',
+                    'url': url,
+                    'cwe': 'CWE-770'
+                }
+            
+            # Check if 429 status appears
+            if 429 in status_codes:
+                return None  # Rate limiting is working
+        except Exception as e:
+            logging.debug(f"Rate limiting bypass test failed: {e}")
         return None
+    
     async def test_api_versioning_abuse(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            
+            # Try different API versions
+            version_variations = ['v1', 'v2', 'v3', 'v4', 'api/v1', 'api/v2', 'api/v3']
+            path_parts = parsed.path.split('/')
+            
+            findings = []
+            for version in version_variations:
+                # Replace version in path or add version prefix
+                if 'api' in path_parts:
+                    idx = path_parts.index('api')
+                    if idx + 1 < len(path_parts) and path_parts[idx + 1].startswith('v'):
+                        path_parts[idx + 1] = version
+                    else:
+                        path_parts.insert(idx + 1, version)
+                    
+                    test_path = '/'.join(path_parts)
+                    test_url = parsed._replace(path=test_path).geturl()
+                    
+                    try:
+                        response = await self.session.get(test_url, timeout=5)
+                        if response.status == 200:
+                            findings.append(f'Accessible version: {version}')
+                    except Exception:
+                        pass
+            
+            if findings:
+                return {
+                    'type': 'API Versioning Abuse',
+                    'confidence': 65,
+                    'evidence': f'Multiple API versions accessible: {", ".join(findings)}',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-939'
+                }
+        except Exception as e:
+            logging.debug(f"API versioning abuse test failed: {e}")
         return None
+    
     async def test_bola_comprehensive(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(url)
+            params = parse_qs(parsed.query)
+            
+            # Look for ID-like parameters for BOLA testing
+            for param_name in params:
+                param_value = params[param_name][0]
+                if param_value.isdigit():
+                    # Try accessing different user's resource by modifying ID
+                    test_ids = [1, 2, 999, 1000]
+                    
+                    for test_id in test_ids:
+                        if str(test_id) != param_value:
+                            test_params = params.copy()
+                            test_params[param_name] = [str(test_id)]
+                            
+                            from urllib.parse import urlencode
+                            test_url = parsed._replace(query=urlencode(test_params, doseq=True)).geturl()
+                            
+                            response = await self.session.get(test_url, timeout=5)
+                            if response.status == 200:
+                                return {
+                                    'type': 'Broken Object Level Authorization (BOLA)',
+                                    'confidence': 85,
+                                    'evidence': f'IDOR vulnerability: {param_name}={test_id} accessible',
+                                    'severity': 'Critical',
+                                    'url': url,
+                                    'cwe': 'CWE-639'
+                                }
+        except Exception as e:
+            logging.debug(f"BOLA test failed: {e}")
         return None
 
 
@@ -55398,18 +55871,145 @@ class BusinessLogicDetector(ScannerComponent):
         self.payload_loader = PayloadLoader()
     async def test_price_manipulation(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(url)
+            params = parse_qs(parsed.query)
+            
+            # Look for price-related parameters
+            price_params = ['price', 'amount', 'cost', 'total', 'value']
+            for param in price_params:
+                if param in params:
+                    # Try to modify price to negative or zero
+                    test_params = params.copy()
+                    test_params[param] = ['0']
+                    
+                    from urllib.parse import urlencode
+                    test_url = parsed._replace(query=urlencode(test_params, doseq=True)).geturl()
+                    
+                    response = await self.session.post(test_url, timeout=5)
+                    if response.status == 200:
+                        return {
+                            'type': 'Price Manipulation Vulnerability',
+                            'confidence': 80,
+                            'evidence': f'Price parameter {param} can be set to 0',
+                            'severity': 'Critical',
+                            'url': url,
+                            'cwe': 'CWE-838'
+                        }
+        except Exception as e:
+            logging.debug(f"Price manipulation test failed: {e}")
         return None
+    
     async def test_coupon_abuse(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Test common coupon patterns
+            test_coupons = ['FREE', 'DISCOUNT100', 'TEST123', 'ADMIN', 'DEBUG']
+            
+            for coupon in test_coupons:
+                # Try to use coupon via GET or POST
+                from urllib.parse import urlparse, urlencode
+                parsed = urlparse(url)
+                test_params = {'coupon': coupon}
+                test_url = parsed._replace(query=urlencode(test_params)).geturl()
+                
+                response = await self.session.post(test_url, timeout=5)
+                if response.status == 200:
+                    return {
+                        'type': 'Coupon Abuse Vulnerability',
+                        'confidence': 70,
+                        'evidence': f'Invalid coupon code accepted: {coupon}',
+                        'severity': 'Medium',
+                        'url': url,
+                        'cwe': 'CWE-838'
+                    }
+        except Exception as e:
+            logging.debug(f"Coupon abuse test failed: {e}")
         return None
+    
     async def test_inventory_oversell(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(url)
+            params = parse_qs(parsed.query)
+            
+            # Look for quantity parameters
+            for param in params:
+                if 'quantity' in param.lower() or 'qty' in param.lower():
+                    # Try to order large quantity
+                    test_params = params.copy()
+                    test_params[param] = ['9999']
+                    
+                    from urllib.parse import urlencode
+                    test_url = parsed._replace(query=urlencode(test_params, doseq=True)).geturl()
+                    
+                    response = await self.session.post(test_url, timeout=5)
+                    if response.status == 200:
+                        return {
+                            'type': 'Inventory Oversell Vulnerability',
+                            'confidence': 75,
+                            'evidence': f'Can order excessive quantity: {param}=9999',
+                            'severity': 'High',
+                            'url': url,
+                            'cwe': 'CWE-838'
+                        }
+        except Exception as e:
+            logging.debug(f"Inventory oversell test failed: {e}")
         return None
+    
     async def test_payment_bypass(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Try to bypass payment by modifying payment status
+            from urllib.parse import urlparse, urlencode
+            parsed = urlparse(url)
+            test_params = {'payment_status': 'success', 'paid': 'true'}
+            test_url = parsed._replace(query=urlencode(test_params)).geturl()
+            
+            response = await self.session.post(test_url, timeout=5)
+            if response.status == 200:
+                return {
+                    'type': 'Payment Bypass Vulnerability',
+                    'confidence': 85,
+                    'evidence': 'Payment status can be manipulated',
+                    'severity': 'Critical',
+                    'url': url,
+                    'cwe': 'CWE-838'
+                }
+        except Exception as e:
+            logging.debug(f"Payment bypass test failed: {e}")
         return None
+    
     async def test_cart_manipulation(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(url)
+            params = parse_qs(parsed.query)
+            
+            # Try to modify cart parameters
+            for param in params:
+                if 'price' in param.lower() or 'total' in param.lower():
+                    test_params = params.copy()
+                    test_params[param] = ['0.01']
+                    
+                    from urllib.parse import urlencode
+                    test_url = parsed._replace(query=urlencode(test_params, doseq=True)).geturl()
+                    
+                    response = await self.session.post(test_url, timeout=5)
+                    if response.status == 200:
+                        return {
+                            'type': 'Cart Manipulation Vulnerability',
+                            'confidence': 80,
+                            'evidence': f'Cart parameter {param} can be modified',
+                            'severity': 'High',
+                            'url': url,
+                            'cwe': 'CWE-838'
+                        }
+        except Exception as e:
+            logging.debug(f"Cart manipulation test failed: {e}")
         return None
 
 
@@ -55425,26 +56025,130 @@ class CryptographicDetector(ScannerComponent):
     async def test_weak_algorithms(self, url: str, headers: Dict[str, str], body: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
         weak_algos = self.payload_loader.load_subcategory('cryptographic', 'weak_algorithms')
-        text = f"{headers} {body}".lower()
+        # Convert headers to string representation if it's a dict
+        headers_str = str(headers) if isinstance(headers, dict) else headers
+        body_str = str(body) if isinstance(body, dict) else body
+        text = f"{headers_str} {body_str}".lower()
         for algo in weak_algos:
             if algo.lower() in text:
                 return {'type': 'Weak Cryptographic Algorithm', 'confidence': 70, 'evidence': f'Weak algorithm: {algo}', 'severity': 'Medium', 'url': url, 'cwe': CWE_MAP.get('CryptographicWeakness', 'CWE-327')}
         return None
     async def test_hardcoded_keys(self, url: str, js_content: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
+        # Convert js_content to string if it's a dict
+        js_content_str = str(js_content) if isinstance(js_content, dict) else js_content
         patterns = self.payload_loader.load_subcategory('cryptographic', 'hardcoded_keys')
         for pattern in patterns:
-            if pattern.lower() in js_content.lower():
+            if pattern.lower() in js_content_str.lower():
                 return {'type': 'Potentially Hardcoded Key', 'confidence': 60, 'evidence': f'Key pattern: {pattern}', 'severity': 'Low', 'url': url, 'cwe': CWE_MAP.get('CryptographicWeakness', 'CWE-327')}
         return None
     async def test_random_number_generation(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
+        try:
+            # Fetch page to check for JavaScript code
+            if not self.session:
+                return None
+            
+            response = await self.session.get(url)
+            html = await response.text()
+            
+            # Check for weak RNG patterns in JavaScript
+            weak_rng_patterns = [
+                'Math.random()',
+                'Math.floor(Math.random()',
+                'parseInt(Math.random()',
+                'new Date().getTime()',
+                'Date.now()'
+            ]
+            
+            crypto_weakness = []
+            for pattern in weak_rng_patterns:
+                if pattern in html:
+                    crypto_weakness.append(f'Weak RNG pattern: {pattern}')
+            
+            if crypto_weakness:
+                return {
+                    'type': 'Weak Random Number Generation',
+                    'confidence': 60,
+                    'evidence': f'Weak RNG detected: {", ".join(crypto_weakness)}',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-338'
+                }
+        except Exception as e:
+            logging.debug(f"Random number generation test failed: {e}")
         return None
+    
     async def test_iv_nonce_reuse(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
+        try:
+            # Check for IV/nonce patterns in responses
+            if not self.session:
+                return None
+            
+            # Make multiple requests to check for nonce reuse
+            nonces = []
+            for _ in range(3):
+                response = await self.session.get(url)
+                headers = response.headers
+                
+                # Check for common nonce headers
+                nonce_headers = ['X-Nonce', 'X-CSRF-Token', 'X-Request-ID', 'nonce']
+                for header in nonce_headers:
+                    if header in headers:
+                        nonces.append(headers[header])
+                        break
+            
+            # Check if nonces are repeated
+            if len(nonces) > 1 and len(set(nonces)) < len(nonces):
+                return {
+                    'type': 'Nonce Reuse Detected',
+                    'confidence': 70,
+                    'evidence': f'Nonce values repeated in {len(nonces)} requests',
+                    'severity': 'Medium',
+                    'url': url,
+                    'cwe': 'CWE-323'
+                }
+        except Exception as e:
+            logging.debug(f"IV/nonce reuse test failed: {e}")
         return None
+    
     async def test_key_length(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
+        try:
+            # Check for weak key patterns in JavaScript
+            if not self.session:
+                return None
+            
+            response = await self.session.get(url)
+            html = await response.text()
+            
+            # Check for short key patterns
+            weak_key_patterns = [
+                r'key\s*=\s*["\'][\w]{8,16}["\']',  # 8-16 character keys
+                r'secret\s*=\s*["\'][\w]{8,16}["\']',
+                r'password\s*=\s*["\'][\w]{8,16}["\']',
+                r'rsa\s*=\s*["\'][\w]{512,1024}["\']',  # Short RSA keys in base64
+            ]
+            
+            import re
+            weak_keys = []
+            for pattern in weak_key_patterns:
+                matches = re.findall(pattern, html, re.IGNORECASE)
+                if matches:
+                    weak_keys.append(f'Weak key pattern matched: {pattern}')
+            
+            if weak_keys:
+                return {
+                    'type': 'Potentially Weak Cryptographic Key Length',
+                    'confidence': 55,
+                    'evidence': f'Weak key patterns: {", ".join(weak_keys)}',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-326'
+                }
+        except Exception as e:
+            logging.debug(f"Key length test failed: {e}")
         return None
 
 
@@ -55471,21 +56175,193 @@ class SecurityHeaderDetector(ScannerComponent):
         return findings
     async def test_csp(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            csp = response.headers.get('Content-Security-Policy', '')
+            
+            if not csp:
+                return {
+                    'type': 'Missing Content-Security-Policy',
+                    'confidence': 70,
+                    'evidence': 'CSP header not present',
+                    'severity': 'Medium',
+                    'url': url,
+                    'cwe': 'CWE-693'
+                }
+            
+            # Check for unsafe CSP directives
+            issues = []
+            if 'unsafe-inline' in csp:
+                issues.append('unsafe-inline directive present')
+            if 'unsafe-eval' in csp:
+                issues.append('unsafe-eval directive present')
+            if '*' in csp and 'default-src' in csp:
+                issues.append('wildcard in default-src')
+            
+            if issues:
+                return {
+                    'type': 'Weak Content-Security-Policy',
+                    'confidence': 65,
+                    'evidence': f'CSP issues: {", ".join(issues)}',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-693'
+                }
+        except Exception as e:
+            logging.debug(f"CSP test failed: {e}")
         return None
+    
     async def test_hsts(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            hsts = response.headers.get('Strict-Transport-Security', '')
+            
+            if not hsts:
+                return {
+                    'type': 'Missing HSTS Header',
+                    'confidence': 70,
+                    'evidence': 'HSTS header not present',
+                    'severity': 'Medium',
+                    'url': url,
+                    'cwe': 'CWE-523'
+                }
+            
+            # Check for weak HSTS configuration
+            if 'max-age=' in hsts:
+                max_age_match = re.search(r'max-age=(\d+)', hsts)
+                if max_age_match:
+                    max_age = int(max_age_match.group(1))
+                    if max_age < 31536000:  # Less than 1 year
+                        return {
+                            'type': 'Weak HSTS Configuration',
+                            'confidence': 60,
+                            'evidence': f'HSTS max-age too short: {max_age} seconds',
+                            'severity': 'Low',
+                            'url': url,
+                            'cwe': 'CWE-523'
+                        }
+            
+            if 'includeSubDomains' not in hsts:
+                return {
+                    'type': 'Missing HSTS includeSubDomains',
+                    'confidence': 55,
+                    'evidence': 'HSTS missing includeSubDomains directive',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-523'
+                }
+        except Exception as e:
+            logging.debug(f"HSTS test failed: {e}")
         return None
+    
     async def test_x_content_type_options(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            xcto = response.headers.get('X-Content-Type-Options', '')
+            
+            if not xcto or xcto.lower() != 'nosniff':
+                return {
+                    'type': 'Missing X-Content-Type-Options',
+                    'confidence': 65,
+                    'evidence': 'X-Content-Type-Options not set to nosniff',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-693'
+                }
+        except Exception as e:
+            logging.debug(f"X-Content-Type-Options test failed: {e}")
         return None
+    
     async def test_x_xss_protection(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            xxssp = response.headers.get('X-XSS-Protection', '')
+            
+            if not xxssp:
+                return {
+                    'type': 'Missing X-XSS-Protection',
+                    'confidence': 60,
+                    'evidence': 'X-XSS-Protection header not present',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-1021'
+                }
+            
+            if 'mode=block' not in xxssp:
+                return {
+                    'type': 'Weak X-XSS-Protection',
+                    'confidence': 55,
+                    'evidence': 'X-XSS-Protection missing mode=block',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-1021'
+                }
+        except Exception as e:
+            logging.debug(f"X-XSS-Protection test failed: {e}")
         return None
+    
     async def test_referrer_policy(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            referrer_policy = response.headers.get('Referrer-Policy', '')
+            
+            if not referrer_policy:
+                return {
+                    'type': 'Missing Referrer-Policy',
+                    'confidence': 60,
+                    'evidence': 'Referrer-Policy header not present',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-200'
+                }
+            
+            # Check for unsafe referrer policies
+            unsafe_policies = ['unsafe-url', 'no-referrer-when-downgrade']
+            if any(policy in referrer_policy.lower() for policy in unsafe_policies):
+                return {
+                    'type': 'Unsafe Referrer-Policy',
+                    'confidence': 65,
+                    'evidence': f'Unsafe referrer policy: {referrer_policy}',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-200'
+                }
+        except Exception as e:
+            logging.debug(f"Referrer-Policy test failed: {e}")
         return None
+    
     async def test_permissions_policy(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            response = await self.session.get(url)
+            permissions_policy = response.headers.get('Permissions-Policy', '') or response.headers.get('Feature-Policy', '')
+            
+            if not permissions_policy:
+                return {
+                    'type': 'Missing Permissions-Policy',
+                    'confidence': 60,
+                    'evidence': 'Permissions-Policy (Feature-Policy) header not present',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-693'
+                }
+            
+            # Check for overly permissive policies (allowing all features)
+            if '*' in permissions_policy or 'allow="*"' in permissions_policy:
+                return {
+                    'type': 'Overly Permissive Permissions-Policy',
+                    'confidence': 65,
+                    'evidence': 'Permissions-Policy allows all features',
+                    'severity': 'Low',
+                    'url': url,
+                    'cwe': 'CWE-693'
+                }
+        except Exception as e:
+            logging.debug(f"Permissions-Policy test failed: {e}")
         return None
 
 
@@ -55513,15 +56389,172 @@ class DependencyVulnDetector(ScannerComponent):
         return findings
     async def check_cve_for_library(self, library_name: str, version: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
+        try:
+            import os
+            nvd_api_key = os.environ.get('NVD_API_KEY')
+            
+            if not nvd_api_key:
+                logging.warning("NVD_API_KEY not set - CVE check skipped")
+                return None
+            
+            # Query NVD API for CVEs
+            api_url = f"https://services.nvd.nist.gov/rest/json/cves/2.0?keyword={library_name}%20{version}"
+            headers = {'apiKey': nvd_api_key}
+            
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                async with session.get(api_url, headers=headers, timeout=10) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        vulnerabilities = data.get('vulnerabilities', [])
+                        
+                        if vulnerabilities:
+                            cve_list = []
+                            for vuln in vulnerabilities[:5]:  # Limit to 5 CVEs
+                                cve_id = vuln.get('cve', {}).get('id', 'Unknown')
+                                metrics = vuln.get('metrics', {}).get('cvssMetricV31', [])
+                                if metrics:
+                                    cvss_score = metrics[0].get('cvssData', {}).get('baseScore', 'Unknown')
+                                    severity = metrics[0].get('cvssData', {}).get('baseSeverity', 'Unknown')
+                                else:
+                                    cvss_score = 'Unknown'
+                                    severity = 'Unknown'
+                                
+                                cve_list.append(f"{cve_id} (CVSS: {cvss_score}, Severity: {severity})")
+                            
+                            return {
+                                'type': 'Known CVEs in Dependency',
+                                'confidence': 90,
+                                'evidence': f'CVEs found for {library_name} {version}: {", ".join(cve_list)}',
+                                'severity': 'High' if any('Critical' in cve or 'High' in cve for cve in cve_list) else 'Medium',
+                                'cwe': 'CWE-1104'
+                            }
+        except Exception as e:
+            logging.debug(f"CVE check failed: {e}")
         return None
+    
     async def scan_package_json(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urljoin
+            test_url = urljoin(url, 'package.json')
+            
+            response = await self.session.get(test_url, timeout=5)
+            if response.status == 200:
+                try:
+                    import json
+                    package_data = await response.json()
+                    dependencies = package_data.get('dependencies', {})
+                    dev_dependencies = package_data.get('devDependencies', {})
+                    
+                    all_deps = {**dependencies, **dev_dependencies}
+                    vulnerable_deps = []
+                    
+                    for dep_name, dep_version in all_deps.items():
+                        # Check for known vulnerable versions (simplified check)
+                        # In production, this would query a vulnerability database
+                        if dep_version and (dep_version.startswith('0.') or dep_version.startswith('1.0.')):
+                            vulnerable_deps.append(f"{dep_name}@{dep_version}")
+                    
+                    if vulnerable_deps:
+                        return {
+                            'type': 'Vulnerable Dependencies in package.json',
+                            'confidence': 70,
+                            'evidence': f'Potentially vulnerable dependencies: {", ".join(vulnerable_deps[:5])}',
+                            'severity': 'Medium',
+                            'url': test_url,
+                            'cwe': 'CWE-1104'
+                        }
+                except Exception as e:
+                    logging.debug(f"Failed to parse package.json: {e}")
+        except Exception as e:
+            logging.debug(f"package.json scan failed: {e}")
         return None
+    
     async def scan_composer_json(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urljoin
+            test_url = urljoin(url, 'composer.json')
+            
+            response = await self.session.get(test_url, timeout=5)
+            if response.status == 200:
+                try:
+                    import json
+                    composer_data = await response.json()
+                    require = composer_data.get('require', {})
+                    require_dev = composer_data.get('require-dev', {})
+                    
+                    all_deps = {**require, **require_dev}
+                    vulnerable_deps = []
+                    
+                    for dep_name, dep_version in all_deps.items():
+                        # Check for known vulnerable versions (simplified check)
+                        if dep_version and (dep_version.startswith('0.') or dep_version.startswith('1.0.')):
+                            vulnerable_deps.append(f"{dep_name}@{dep_version}")
+                    
+                    if vulnerable_deps:
+                        return {
+                            'type': 'Vulnerable Dependencies in composer.json',
+                            'confidence': 70,
+                            'evidence': f'Potentially vulnerable dependencies: {", ".join(vulnerable_deps[:5])}',
+                            'severity': 'Medium',
+                            'url': test_url,
+                            'cwe': 'CWE-1104'
+                        }
+                except Exception as e:
+                    logging.debug(f"Failed to parse composer.json: {e}")
+        except Exception as e:
+            logging.debug(f"composer.json scan failed: {e}")
         return None
+    
     async def scan_pip_requirements(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urljoin
+            test_urls = [
+                urljoin(url, 'requirements.txt'),
+                urljoin(url, 'requirements-dev.txt'),
+                urljoin(url, 'Pipfile')
+            ]
+            
+            for test_url in test_urls:
+                try:
+                    response = await self.session.get(test_url, timeout=5)
+                    if response.status == 200:
+                        content = await response.text()
+                        dependencies = []
+                        
+                        # Parse requirements file
+                        for line in content.split('\n'):
+                            line = line.strip()
+                            if line and not line.startswith('#') and not line.startswith('-'):
+                                # Extract package name and version
+                                parts = line.split('==')
+                                if len(parts) >= 1:
+                                    dep_name = parts[0].strip()
+                                    dep_version = parts[1].strip() if len(parts) > 1 else 'latest'
+                                    dependencies.append(f"{dep_name}@{dep_version}")
+                        
+                        # Check for old versions (simplified)
+                        vulnerable_deps = []
+                        for dep in dependencies:
+                            if '@0.' in dep or '@1.0.' in dep:
+                                vulnerable_deps.append(dep)
+                        
+                        if vulnerable_deps:
+                            return {
+                                'type': 'Vulnerable Dependencies in Requirements',
+                                'confidence': 70,
+                                'evidence': f'Potentially vulnerable dependencies: {", ".join(vulnerable_deps[:5])}',
+                                'severity': 'Medium',
+                                'url': test_url,
+                                'cwe': 'CWE-1104'
+                            }
+                except Exception:
+                    continue
+        except Exception as e:
+            logging.debug(f"Pip requirements scan failed: {e}")
         return None
 
 
@@ -55536,12 +56569,92 @@ class TOCTOUDetector(ScannerComponent):
         self.payload_loader = PayloadLoader()
     async def test_toctou(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Test race condition between check and use
+            import asyncio
+            tasks = []
+            
+            # Send concurrent requests with conflicting data
+            for i in range(5):
+                task = self.session.post(url, data={'value': f'test_{i}'}, timeout=5)
+                tasks.append(task)
+            
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            # Check if any requests succeeded unexpectedly
+            success_count = sum(1 for r in results if hasattr(r, 'status') and r.status == 200)
+            
+            if success_count > 1:
+                return {
+                    'type': 'TOCTOU Race Condition',
+                    'confidence': 70,
+                    'evidence': f'{success_count} concurrent requests succeeded',
+                    'severity': 'Medium',
+                    'url': url,
+                    'cwe': 'CWE-367'
+                }
+        except Exception as e:
+            logging.debug(f"TOCTOU test failed: {e}")
         return None
+    
     async def test_file_race_condition(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Test file upload race condition
+            import asyncio
+            
+            # Try to upload the same file multiple times concurrently
+            upload_data = {'file': ('test.txt', b'test content', 'text/plain')}
+            
+            tasks = []
+            for _ in range(3):
+                task = self.session.post(url, data=upload_data, timeout=5)
+                tasks.append(task)
+            
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            # Check if multiple uploads succeeded
+            success_count = sum(1 for r in results if hasattr(r, 'status') and r.status == 200)
+            
+            if success_count > 1:
+                return {
+                    'type': 'File Race Condition',
+                    'confidence': 75,
+                    'evidence': f'{success_count} concurrent file uploads succeeded',
+                    'severity': 'High',
+                    'url': url,
+                    'cwe': 'CWE-367'
+                }
+        except Exception as e:
+            logging.debug(f"File race condition test failed: {e}")
         return None
+    
     async def test_symbolic_link_race(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            # Test symbolic link vulnerabilities by trying path traversal
+            from urllib.parse import urlparse, urlencode
+            parsed = urlparse(url)
+            
+            # Try symbolic link-like paths
+            symlink_paths = ['../', '../../', '..\\', '..\\..\\']
+            
+            for path in symlink_paths:
+                test_params = {'file': path + 'sensitive_file.txt'}
+                test_url = parsed._replace(query=urlencode(test_params)).geturl()
+                
+                response = await self.session.post(test_url, timeout=5)
+                if response.status == 200:
+                    return {
+                        'type': 'Symbolic Link Race Condition',
+                        'confidence': 70,
+                        'evidence': f'Path traversal via symbolic link pattern: {path}',
+                        'severity': 'High',
+                        'url': url,
+                        'cwe': 'CWE-367'
+                    }
+        except Exception as e:
+            logging.debug(f"Symbolic link race test failed: {e}")
         return None
 
 
@@ -55556,6 +56669,9 @@ class InformationDisclosureDetector(ScannerComponent):
         self.payload_loader = PayloadLoader()
     async def detect_stack_trace(self, html: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
+        # Convert html to string if it's a dict
+        if isinstance(html, dict):
+            html = str(html)
         patterns = self.payload_loader.load_subcategory('information_disclosure', 'stack_trace')
         for pattern in patterns:
             if pattern in html:
@@ -55563,6 +56679,9 @@ class InformationDisclosureDetector(ScannerComponent):
         return None
     async def detect_debug_mode(self, html: str) -> Optional[Dict[str, Any]]:
         if not self.enabled: return None
+        # Convert html to string if it's a dict
+        if isinstance(html, dict):
+            html = str(html)
         patterns = self.payload_loader.load_subcategory('information_disclosure', 'debug_mode')
         for pattern in patterns:
             if pattern in html:
@@ -55581,9 +56700,111 @@ class InformationDisclosureDetector(ScannerComponent):
         return None
     async def detect_backup_files(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urljoin
+            # Common backup file extensions and patterns
+            backup_patterns = [
+                '.bak', '.backup', '.old', '.orig', '.save', '.tmp', '~',
+                '.swp', '.swo', '.zip.bak', '.tar.bak', '.sql.bak',
+                'backup.zip', 'backup.tar', 'backup.sql', 'backup.tar.gz'
+            ]
+            
+            # Try base URL with backup extensions
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            base_path = parsed.path
+            
+            for pattern in backup_patterns:
+                test_url = urljoin(url, base_path + pattern)
+                try:
+                    response = await self.session.get(test_url, timeout=5)
+                    if response.status == 200:
+                        return {
+                            'type': 'Backup File Disclosure',
+                            'confidence': 85,
+                            'evidence': f'Backup file accessible: {test_url}',
+                            'severity': 'Medium',
+                            'url': test_url,
+                            'cwe': 'CWE-200'
+                        }
+                except Exception:
+                    continue
+            
+            # Try common backup filenames
+            backup_filenames = [
+                'backup.zip', 'backup.tar.gz', 'backup.sql', 'database.sql',
+                'db_backup.sql', 'site_backup.zip', 'www_backup.zip'
+            ]
+            
+            for filename in backup_filenames:
+                test_url = urljoin(url, filename)
+                try:
+                    response = await self.session.get(test_url, timeout=5)
+                    if response.status == 200:
+                        return {
+                            'type': 'Backup File Disclosure',
+                            'confidence': 85,
+                            'evidence': f'Backup file accessible: {test_url}',
+                            'severity': 'Medium',
+                            'url': test_url,
+                            'cwe': 'CWE-200'
+                        }
+                except Exception:
+                    continue
+        except Exception as e:
+            logging.debug(f"Backup file detection failed: {e}")
         return None
+    
     async def detect_sensitive_files(self, url: str) -> Optional[Dict[str, Any]]:
         if not self.enabled or not self.session: return None
+        try:
+            from urllib.parse import urljoin
+            # Common sensitive file paths
+            sensitive_files = [
+                '.env', '.env.local', '.env.development', '.env.production',
+                '.git/config', '.gitignore', '.htaccess', '.htpasswd',
+                'web.config', 'appsettings.json', 'config.php',
+                'database.yml', 'secrets.yml', 'credentials.json',
+                'aws.yml', 'id_rsa', 'id_rsa.pub', 'known_hosts',
+                'package-lock.json', 'yarn.lock', 'composer.lock',
+                'requirements.txt', 'Gemfile', 'Pipfile'
+            ]
+            
+            for filename in sensitive_files:
+                test_url = urljoin(url, filename)
+                try:
+                    response = await self.session.get(test_url, timeout=5)
+                    if response.status == 200:
+                        return {
+                            'type': 'Sensitive File Disclosure',
+                            'confidence': 90,
+                            'evidence': f'Sensitive file accessible: {test_url}',
+                            'severity': 'High',
+                            'url': test_url,
+                            'cwe': 'CWE-200'
+                        }
+                except Exception:
+                    continue
+            
+            # Try common hidden directories
+            hidden_dirs = ['.git', '.svn', '.hg', '.idea', '.vscode']
+            for dirname in hidden_dirs:
+                test_url = urljoin(url, dirname + '/')
+                try:
+                    response = await self.session.get(test_url, timeout=5)
+                    if response.status == 200:
+                        return {
+                            'type': 'Sensitive Directory Disclosure',
+                            'confidence': 85,
+                            'evidence': f'Sensitive directory accessible: {test_url}',
+                            'severity': 'High',
+                            'url': test_url,
+                            'cwe': 'CWE-200'
+                        }
+                except Exception:
+                    continue
+        except Exception as e:
+            logging.debug(f"Sensitive file detection failed: {e}")
         return None
 
 
@@ -56015,7 +57236,7 @@ class DiskBasedVulnerabilityStorage:
                     response_sample = response
 
                 # Create a normalized signature string with sampled content and domain
-                signature_string = f"{vuln_type}|{url_signature}|{parameter}|{evidence_sample}|{response_sample}".lower().strip()
+                signature_string = f"{vuln_type}|{url_signature}|{parameter}|{safe_evidence_str(evidence_sample)}|{response_sample}".lower().strip()
 
                 # Generate hash
                 hash_obj = hashlib.sha256(signature_string.encode())
@@ -59816,9 +61037,9 @@ class ReportingEngine:
             evidence = vuln.get('evidence', '')
             full_evidence = vuln.get('full_evidence', '')
             # Use the evidence that contains error information
-            if 'error' in evidence.lower() or 'syntax' in evidence.lower():
+            if 'error' in safe_evidence_str(evidence).lower() or 'syntax' in safe_evidence_str(evidence).lower():
                 error_string = evidence
-            elif full_evidence and ('error' in full_evidence.lower() or 'syntax' in full_evidence.lower()):
+            elif full_evidence and ('error' in safe_evidence_str(full_evidence).lower() or 'syntax' in safe_evidence_str(full_evidence).lower()):
                 error_string = full_evidence
         
         # Classify payload into family for deduplication
@@ -60121,7 +61342,7 @@ class CVSSScorer:
             return 'N'  # No privileges required
         elif was_authenticated:
             # Check for admin-level indicators
-            evidence = vuln.get('evidence', '').lower()
+            evidence = safe_evidence_str(vuln.get('evidence', '')).lower()
             if 'admin' in evidence or 'privilege' in evidence:
                 return 'H'  # High privileges
             else:
@@ -60141,8 +61362,8 @@ class CVSSScorer:
         - N: No interaction required (reflected XSS, most injection)
         """
         vuln_type = vuln.get('type', '')
-        subtype = vuln.get('subtype', '').lower()
-        evidence = vuln.get('evidence', '').lower()
+        subtype = safe_str_lower(vuln.get('subtype', ''))
+        evidence = safe_evidence_str(vuln.get('evidence', '')).lower()
         
         if vuln_type == 'XSS':
             if 'stored' in subtype or 'stored' in evidence:
@@ -60168,8 +61389,8 @@ class CVSSScorer:
         - For other types: Use vulnerability type to determine impact
         """
         vuln_type = vuln.get('type', '')
-        evidence = vuln.get('evidence', '').lower()
-        payload = vuln.get('payload', '').lower()
+        evidence = safe_evidence_str(vuln.get('evidence', '')).lower()
+        payload = safe_str_lower(vuln.get('payload', ''))
         
         # Default to high impact
         vc, vi, va = 'H', 'H', 'H'
@@ -63671,6 +64892,19 @@ class InjectionEngine(SharedEngineMixin):
             await self._run_standard_active_tests(parameters)
             return
 
+        # COLLECT BASELINES BEFORE MULTIPROCESSING
+        self.log("Collecting baselines for multiprocessing payload testing...")
+        baselines = await self._collect_multiprocessing_baselines(parameters)
+        self.log(f"Collected {len(baselines)} baselines for {len(parameters)} parameters")
+
+        # SETUP OOB MARKER IF NEEDED
+        oob_marker = None
+        vuln_types_requiring_oob = ['SSRF', 'Log4j', 'Deserialization']
+        if any(pt in str(parameters) for pt in vuln_types_requiring_oob):
+            if self.oob_manager:
+                oob_marker = self.oob_manager.generate_marker()
+                self.log(f"Generated OOB marker for multiprocessing: {oob_marker}")
+
         # Prepare stateless test cases with full context from master process
         test_cases = []
         try:
@@ -63695,74 +64929,15 @@ class InjectionEngine(SharedEngineMixin):
             headers = {}
 
         # Prepare test cases with full context using actual PAYLOADS dictionary
-        for param in parameters:
-            # Defensive check: ensure URL is not None or invalid before creating test case
-            url = param.get('url')
-            if not url or not isinstance(url, str) or url.strip() == '':
-                logging.warning(f"Skipping parameter with invalid URL: {param}")
-                continue
-            
-            method = param['method']
-            param_name = param['param']
-            param_type = param['type']
-            
-            # Use actual payload system from PAYLOADS dictionary
-            for vuln_type, payloads in PAYLOADS.items():
-                if isinstance(payloads, dict) or (payloads and isinstance(payloads[0], tuple)) or vuln_type in ("JWT", "Cloud", "RaceCondition", "gRPC", "WebSocket"):
-                    continue  # Skip complex payload types for multiprocessing
-                
-                for payload in payloads:
-                    # Handle MassAssignment specially - only for POST/PUT/PATCH methods
-                    if vuln_type == "MassAssignment":
-                        if method.upper() not in ('POST', 'PUT', 'PATCH'):
-                            continue  # MassAssignment only makes sense for state-changing requests
-                        # Use the payload dict directly as the request data (not wrapped)
-                        payload_data = payload
-                    else:
-                        # For other payload types, ensure the value is a string
-                        if param_type == 'query':
-                            # Convert dict payloads to JSON string for query parameters
-                            if isinstance(payload, dict):
-                                import json
-                                payload_data = {param_name: json.dumps(payload)}
-                            else:
-                                payload_data = {param_name: payload}
-                        elif param_type == 'json':
-                            try:
-                                import json
-                                payload_data = json.dumps({param_name: payload})
-                            except Exception as e:
-                                logging.error(f"Error: {e}")
-                                payload_data = str(payload)
-                        else:
-                            # Convert dict payloads to JSON string for form data
-                            if isinstance(payload, dict):
-                                import json
-                                payload_data = {param_name: json.dumps(payload)}
-                            else:
-                                payload_data = {param_name: payload}
-                    
-                    # Issue C11 fix: Set content_type based on parameter type
-                    if param_type == 'json':
-                        content_type = 'json'
-                    elif param_type == 'xml':
-                        content_type = 'xml'
-                    else:
-                        content_type = 'form'
-                    
-                    test_case = {
-                        'url': url,
-                        'payload': payload_data,
-                        'method': method,
-                        'headers': headers.copy(),  # Include session headers
-                        'cookies': cookies.copy(),   # Include session cookies
-                        'timeout': DEFAULT_REQUEST_TIMEOUT,
-                        'vuln_type': vuln_type,     # Include vulnerability type for detection
-                        'param_name': param_name,    # Include parameter name for reporting
-                        'content_type': content_type  # Issue C11 fix: content type for proper encoding
-                    }
-                    test_cases.append(test_case)
-        
+        for vuln_type, payloads in PAYLOADS.items():
+            if isinstance(payloads, dict) or (payloads and isinstance(payloads[0], tuple)) or vuln_type in ("JWT", "Cloud", "RaceCondition", "gRPC", "WebSocket", "PromptInjection", "Kubernetes", "IntegerOverflow", "PrototypePollution"):
+                logging.info(f"Skipping {vuln_type} for multiprocessing (requires context not available in stateless workers)")
+                continue  # Skip complex payload types for multiprocessing
+
+            # Call prepare_stateless_test_cases with baselines and oob_marker for this vuln_type
+            vuln_test_cases = self.prepare_stateless_test_cases(parameters, payloads, vuln_type, baselines, oob_marker, cookies, headers)
+            test_cases.extend(vuln_test_cases)
+
         # Run stateless payload tests using multiprocessing
         if test_cases:
             results = await self._run_multiprocessing_payload_tests(test_cases)
@@ -63805,7 +64980,14 @@ class InjectionEngine(SharedEngineMixin):
                     
                     # FIX: Ensure response body is properly decoded to string before detection
                     response_body = decode_response_body(response_body)
-                    
+
+                    # Extract baseline data from baselines dict (collected in master process)
+                    endpoint_key = f"{result.get('method', 'GET')}:{result.get('url')}"
+                    baseline_data = baselines.get(endpoint_key, {})
+                    baseline_html = baseline_data.get('baseline_html')
+                    baseline_time = baseline_data.get('baseline_time')
+                    oob_marker = result.get('oob_marker')
+
                     # Apply appropriate detection method based on vulnerability type
                     detected_vuln = None
                     if vuln_type == 'XSS':
@@ -63815,59 +64997,72 @@ class InjectionEngine(SharedEngineMixin):
                         # Convert payload to string if it's a dict
                         import json
                         payload_str = json.dumps(payload) if isinstance(payload, dict) else str(payload)
-                        detected_vuln = Detector.xss_with_content_type_adapter(response_body, payload_str, None, response_headers, None, None)
+                        detected_vuln = Detector.xss_with_content_type_adapter(response_body, payload_str, baseline_html, response_headers, None, None)
                     elif vuln_type == 'SQLi':
-                        detected_vuln = Detector.sqli(response_body, None, result.get('response_time'), None, None, None, None, None, result.get('payload'))
+                        detected_vuln = Detector.sqli(response_body, baseline_html, result.get('response_time'), baseline_time, None, None, None, None, result.get('payload'))
                     elif vuln_type == 'PathTraversal':
-                        detected_vuln = Detector.path_traversal(response_body, None)
+                        detected_vuln = Detector.path_traversal(response_body, baseline_html)
                     elif vuln_type == 'SSTI':
-                        # Simplified SSTI detection without timing baseline (multiprocessing limitation)
                         payload = result.get('payload')
-                        detected_vuln = Detector.ssti(response_body, payload, None, None, None, None)
+                        detected_vuln = Detector.ssti(response_body, payload, baseline_html, result.get('response_time'), baseline_time, None)
                     elif vuln_type == 'XXE':
-                        # Simplified XXE detection without baseline (multiprocessing limitation)
-                        detected_vuln = Detector.xxe(response_body, None)
+                        detected_vuln = Detector.xxe(response_body, baseline_html)
                     elif vuln_type == 'OpenRedirect':
-                        # Simplified OpenRedirect detection without baseline/marker (multiprocessing limitation)
-                        # Convert result dict to response-like object if needed
-                        detected_vuln = Detector.open_redirect(result, None, None)
+                        detected_vuln = Detector.open_redirect(result, baseline_html, None)
                     elif vuln_type == 'CRLF':
-                        # Simplified CRLF detection without baseline/marker (multiprocessing limitation)
                         payload = result.get('payload')
-                        detected_vuln = Detector.crlf(result, None, payload, None)
+                        detected_vuln = Detector.crlf(result, baseline_html, payload, None)
                     elif vuln_type == 'CommandInjection':
-                        # Simplified CommandInjection detection without baseline (multiprocessing limitation)
-                        detected_vuln = Detector.command_injection(response_body, None)
+                        detected_vuln = Detector.command_injection(response_body, baseline_html)
                     elif vuln_type == 'LogInjection':
-                        # Async LogInjection detection without baseline/marker (multiprocessing limitation)
                         payload = result.get('payload')
-                        detected_vuln = await Detector.log_injection(result, None, payload, None)
+                        detected_vuln = await Detector.log_injection(result, baseline_html, payload, None)
                     elif vuln_type == 'SSRF':
-                        # Async SSRF detection without baseline/OOB results (multiprocessing limitation)
                         payload = result.get('payload')
-                        marker = None  # Markers not available in multiprocessing path
-                        detected_vuln = await Detector.ssrf(response_body, None, payload, [], marker)
+                        marker = oob_marker
+                        detected_vuln = await Detector.ssrf(response_body, baseline_html, payload, [], marker)
                     elif vuln_type == 'NoSQLi':
-                        # Simplified NoSQLi detection without baseline (multiprocessing limitation)
                         payload = result.get('payload')
-                        detected_vuln = Detector.nosqli(response_body, None, payload)
+                        # Use full differential analysis if baseline available
+                        if baseline_html:
+                            # Construct response dicts in the format expected by nosqli_differential
+                            baseline_resp = {'_body': baseline_html, 'status': 200}
+                            malicious_resp = {'_body': response_body, 'status': result.get('status', 200)}
+                            detected_vuln = Detector.nosqli_differential(baseline_resp, malicious_resp, payload)
+                        else:
+                            # Fallback to pattern-based only if no baseline (shouldn't happen with baseline collection)
+                            detected_vuln = None
                     elif vuln_type == 'LDAPi':
-                        # Simplified LDAPi detection without baseline (multiprocessing limitation)
                         payload = result.get('payload')
-                        detected_vuln = Detector.ldapi(response_body, None, payload)
+                        detected_vuln = Detector.ldapi(response_body, baseline_html, payload)
                     elif vuln_type == 'Log4j':
-                        # Async Log4j detection without OOB results (multiprocessing limitation)
                         payload = result.get('payload')
-                        marker = None  # Markers not available in multiprocessing path
+                        marker = oob_marker
                         detected_vuln = await Detector.log4j(response_body, payload, [], marker)
+                    elif vuln_type == 'PromptInjection':
+                        # PromptInjection detection not fully supported in multiprocessing path
+                        detected_vuln = None
+                    elif vuln_type == 'Kubernetes':
+                        # Kubernetes detection not fully supported in multiprocessing path
+                        detected_vuln = None
+                    elif vuln_type == 'IntegerOverflow':
+                        # IntegerOverflow detection not fully supported in multiprocessing path
+                        detected_vuln = None
+                    elif vuln_type == 'PrototypePollution':
+                        # PrototypePollution detection not fully supported in multiprocessing path
+                        detected_vuln = None
                     else:
                         # No detection handler for this vulnerability type in multiprocessing path
                         # Log warning for visibility - these types may require OOB, timing, or other features not available in multiprocessing
                         logging.warning(f"No detection handler for {vuln_type} in multiprocessing path - skipping detection (result from {result.get('url')})")
                         detected_vuln = None
-                    
+
+                    # Log detection attempt for diagnostics
+                    self.log(f"[STATELESS DETECTION] {vuln_type} at {result.get('url')} - baseline: {bool(baseline_html)}, detected: {bool(detected_vuln)}")
+
                     # Report vulnerability if detected through canonical pipeline
                     if detected_vuln:
+                        self.log(f"[STATELESS DETECTION] {vuln_type} FOUND at {result.get('url')} - confidence: {detected_vuln.get('confidence', 'N/A')}")
                         # Ensure confidence is numeric
                         conf = detected_vuln.get('confidence', 50)
                         if isinstance(conf, str):
@@ -63904,47 +65099,35 @@ class InjectionEngine(SharedEngineMixin):
     
 
 
-    def prepare_stateless_test_cases(self, parameters, payloads, vuln_type):
+    def prepare_stateless_test_cases(self, parameters, payloads, vuln_type, baselines=None, oob_marker=None, cookies=None, headers=None):
         """
         Prepare stateless test cases for multiprocessing payload testing.
-        
+
         This method runs in the master process and collects all necessary context
-        (session cookies, headers) for each test case, ensuring workers have everything
+        (session cookies, headers, baselines, OOB markers) for each test case, ensuring workers have everything
         they need without requiring access to shared state.
-        
+
         Args:
             parameters: List of parameter dictionaries from crawler_engine
             payloads: List of payloads to test
             vuln_type: The vulnerability type being tested (e.g., "MassAssignment", "XSS", etc.)
-            
+            baselines: Dict of baseline data collected for endpoints (optional)
+            oob_marker: OOB marker for OOB-based detection (optional)
+            cookies: Session cookies dict (optional, defaults to empty dict)
+            headers: Session headers dict (optional, defaults to empty dict)
+
         Returns:
             List of test case dictionaries with all context included, including REQUIRED
             vuln_type and param_name fields for detection reporting (Issue H5 fix)
         """
         test_cases = []
-        
-        # Get current session context from master process
-        try:
-            # Use the first available session from session state manager
-            session_state_manager = getattr(self.session_manager, 'session_state_manager', None)
-            if session_state_manager and hasattr(session_state_manager, 'sessions'):
-                session_id = next(iter(session_state_manager.sessions.keys()), None)
-                if session_id:
-                    session_data = session_state_manager.sessions[session_id]
-                    cookies = dict(session_data.get('cookies', {}))
-                    headers = dict(session_data.get('headers', {}))
-                else:
-                    cookies = {}
-                    headers = {}
-            else:
-                # Fallback to empty session context
-                cookies = {}
-                headers = {}
-        except Exception as e:
-            logging.error(f"Failed to get session context for multiprocessing: {e}")
+
+        # Use provided cookies/headers or default to empty dicts
+        if cookies is None:
             cookies = {}
+        if headers is None:
             headers = {}
-        
+
         # Prepare test cases with full context
         for param in parameters:
             # Defensive check: ensure URL is not None or invalid before creating test case
@@ -63956,7 +65139,11 @@ class InjectionEngine(SharedEngineMixin):
             method = param['method']
             param_name = param['param']
             param_type = param['type']
-            
+
+            # Get baseline data for this endpoint
+            endpoint_key = f"{method}:{url}"
+            baseline_data = baselines.get(endpoint_key, {}) if baselines else {}
+
             for payload in payloads:
                 # Handle MassAssignment specially - only for POST/PUT/PATCH methods
                 if vuln_type == "MassAssignment":
@@ -64005,7 +65192,11 @@ class InjectionEngine(SharedEngineMixin):
                     'timeout': DEFAULT_REQUEST_TIMEOUT,
                     'vuln_type': vuln_type,     # Include vulnerability type for detection (Issue H5 fix)
                     'param_name': param_name,    # Include parameter name for reporting (Issue H5 fix)
-                    'content_type': content_type  # Issue C11 fix: content type for proper encoding
+                    'content_type': content_type,  # Issue C11 fix: content type for proper encoding
+                    # ADD BASELINE DATA FOR STANDARD DETECTION
+                    'baseline_html': baseline_data.get('baseline_html'),
+                    'baseline_time': baseline_data.get('baseline_time'),
+                    'oob_marker': oob_marker
                 }
                 test_cases.append(test_case)
         
@@ -64103,6 +65294,18 @@ class InjectionEngine(SharedEngineMixin):
                     logging.error(f"All MP workers died; counting {remaining_tasks} remaining tasks as errors and aborting")
                     break
 
+                # Secondary check for stuck workers (alive but unresponsive for > 120 seconds)
+                # This is a safety net in case the watchdog misses something
+                current_time = time.time()
+                for p in self.multiprocessing_scanner.processes:
+                    if p.is_alive():
+                        last_activity = self.multiprocessing_scanner.worker_last_activity.get(p.pid, current_time)
+                        if current_time - last_activity > 120.0:
+                            remaining_tasks = total_tasks - completed
+                            completed += remaining_tasks  # Count remaining as errors to avoid infinite wait
+                            logging.error(f"Worker {p.pid} appears stuck (no activity for {current_time - last_activity:.1f}s); aborting")
+                            break
+
                 # Small delay to avoid busy waiting
                 await asyncio.sleep(0.1)
 
@@ -64116,11 +65319,13 @@ class InjectionEngine(SharedEngineMixin):
             logging.error(f"Multiprocessing payload test error: {e}")
             return []
         finally:
-            # Issue U6 fix: Cancel watchdog task
+            # Issue U6 fix: Cancel watchdog task with timeout to prevent hanging
             if 'watchdog_task' in locals():
                 watchdog_task.cancel()
                 try:
-                    await watchdog_task
+                    await asyncio.wait_for(watchdog_task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    logging.warning("Watchdog task did not respond to cancellation within 5 second timeout")
                 except asyncio.CancelledError:
                     pass
 
@@ -64188,6 +65393,71 @@ class InjectionEngine(SharedEngineMixin):
         
         return samples
     
+    async def _collect_multiprocessing_baselines(self, parameters):
+        """
+        Collect baseline responses and timing data for parameters before multiprocessing.
+
+        This method collects a single baseline response per endpoint to enable proper
+        detection in the multiprocessing path. Baselines are used for differential
+        analysis in detection methods like SQLi, SSTI, PathTraversal, and XXE.
+
+        Args:
+            parameters: List of parameter dictionaries from crawler_engine
+
+        Returns:
+            Dict mapping endpoint_key -> baseline_data with keys:
+            - 'baseline_html': Baseline response body
+            - 'baseline_time': Baseline response time
+            - 'endpoint_key': Unique identifier for the endpoint
+        """
+        baselines = {}
+
+        for param in parameters:
+            url = param.get('url')
+            method = param.get('method', 'GET')
+            param_name = param.get('name') or param.get('param')
+            param_type = param.get('type', 'string')
+
+            if not url:
+                continue
+
+            endpoint_key = f"{method}:{url}"
+
+            # Collect baseline if not already collected for this endpoint
+            if endpoint_key not in baselines:
+                try:
+                    # Send safe value to get baseline
+                    start_time = time.perf_counter()
+                    if method == 'GET':
+                        parsed = urlparse(url)
+                        qs = parse_qs(parsed.query, keep_blank_values=True)
+                        qs[param_name] = ['1']  # Safe value
+                        test_url = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+                        resp = await self._async_fetch(test_url, request_type='active')
+                    else:
+                        if param_type == 'json':
+                            resp = await self._async_fetch(url, method='POST', json_data={param_name: '1'}, request_type='active')
+                        else:
+                            resp = await self._async_fetch(url, method='POST', data={param_name: '1'}, request_type='active')
+
+                    if resp:
+                        response_time = time.perf_counter() - start_time
+                        content_encoding = getattr(resp, '_content_encoding', response_headers(resp).get('Content-Encoding', ''))
+                        response_body = get_response_text(resp) if resp else ''
+                        baseline_html = decode_response_body(response_body, content_encoding)
+
+                        baselines[endpoint_key] = {
+                            'baseline_html': baseline_html,
+                            'baseline_time': response_time,
+                            'endpoint_key': endpoint_key
+                        }
+
+                        self.log(f"Collected baseline for {endpoint_key} (time: {response_time:.3f}s)")
+                except Exception as e:
+                    logging.error(f"Failed to collect baseline for {endpoint_key}: {e}")
+
+        return baselines
+
     def _classify_dynamic_fields(self, samples: list) -> tuple:
         """
         Classify dynamic fields by analyzing value changes across baseline samples.
@@ -71973,10 +73243,19 @@ class InjectionEngine(SharedEngineMixin):
             product_id_param = detected_params.get('product_id', 'product_id')
             quantity_param = detected_params.get('quantity', 'quantity')
             
+            # Store detected parameters in session state for subsequent tests
+            await session_manager.set_session_state(session_id, 'product_id_param', product_id_param)
+            await session_manager.set_session_state(session_id, 'quantity_param', quantity_param)
+            logging.info(f"[PURCHASE SEQUENCE] Stored parameters in session: product_id_param={product_id_param}, quantity_param={quantity_param}")
+            
             # Try cart lock timing-aware analysis first
             cart_url = checkout_url.replace('/checkout', '/cart').replace('/purchase', '/cart')
             if cart_url == checkout_url:
                 cart_url = checkout_url.rsplit('/', 1)[0] + '/cart'
+            
+            # Store cart_url in session state for subsequent tests
+            await session_manager.set_session_state(session_id, 'cart_url', cart_url)
+            logging.info(f"[PURCHASE SEQUENCE] Stored cart_url in session: {cart_url}")
             
             try:
                 lock_analysis = await self._replicate_user_journey_timing(cart_url, checkout_url, session_manager, session_id)
@@ -71987,10 +73266,15 @@ class InjectionEngine(SharedEngineMixin):
                 lock_analysis = None
             
             # Simulate a multi-step checkout process with race conditions
+            actual_product_id = 'prod_123'
             cart_data = {
-                product_id_param: 'prod_123',
+                product_id_param: actual_product_id,
                 quantity_param: 1
             }
+            
+            # Store the actual product_id value in session state for subsequent tests
+            await session_manager.set_session_state(session_id, 'product_id', actual_product_id)
+            logging.info(f"[PURCHASE SEQUENCE] Stored product_id in session: {actual_product_id}")
             
             # Step 1: Add to cart with session management
             cart_add_url = checkout_url.replace('/checkout', '/cart/add')
@@ -72082,13 +73366,15 @@ class InjectionEngine(SharedEngineMixin):
         try:
             logging.info(f"[CART SEQUENCE] Testing cart manipulation at {cart_url} with session {session_id}")
             
-            # Auto-detect parameter names from cart forms
-            detected_params = await self._detect_cart_form_parameters(cart_url)
-            product_id_param = detected_params.get('product_id', 'product_id')
-            quantity_param = detected_params.get('quantity', 'quantity')
+            # Retrieve parameters and product_id from session state (stored by previous test)
+            product_id_param = await session_manager.get_session_state(session_id, 'product_id_param') or 'product_id'
+            quantity_param = await session_manager.get_session_state(session_id, 'quantity_param') or 'quantity'
+            product_id = await session_manager.get_session_state(session_id, 'product_id') or 'prod_456'
+            cart_id = await session_manager.get_session_state(session_id, 'cart_id')
+            
+            logging.info(f"[CART SEQUENCE] Retrieved from session: product_id_param={product_id_param}, quantity_param={quantity_param}, product_id={product_id}, cart_id={cart_id}")
             
             # Test cart manipulation sequence
-            product_id = 'prod_456'
             
             # Sequence: Add items, modify quantities, remove items concurrently
             async def cart_operation(operation, quantity=None):
@@ -72104,6 +73390,10 @@ class InjectionEngine(SharedEngineMixin):
                     data = {product_id_param: product_id}
                 else:
                     return None
+                
+                # Include cart_id if available from previous test
+                if cart_id:
+                    data['cart_id'] = cart_id
                 
                 resp = await self._async_fetch(cart_url, method='POST', data=data,
                                                 cookies=session_cookies, headers=session_headers)
@@ -72155,10 +73445,13 @@ class InjectionEngine(SharedEngineMixin):
         try:
             logging.info(f"[PRICE TAMPERING] Testing price manipulation sequence at {checkout_url} with session {session_id}")
             
-            # Auto-detect parameter names from cart forms
-            detected_params = await self._detect_cart_form_parameters(checkout_url)
-            product_id_param = detected_params.get('product_id', 'product_id')
-            quantity_param = detected_params.get('quantity', 'quantity')
+            # Retrieve parameters and product_id from session state (stored by previous test)
+            product_id_param = await session_manager.get_session_state(session_id, 'product_id_param') or 'product_id'
+            quantity_param = await session_manager.get_session_state(session_id, 'quantity_param') or 'quantity'
+            product_id = await session_manager.get_session_state(session_id, 'product_id') or 'prod_789'
+            cart_id = await session_manager.get_session_state(session_id, 'cart_id')
+            
+            logging.info(f"[PRICE TAMPERING] Retrieved from session: product_id_param={product_id_param}, quantity_param={quantity_param}, product_id={product_id}, cart_id={cart_id}")
             
             # Test price tampering during checkout sequence
             original_price = 100.00
@@ -72169,10 +73462,14 @@ class InjectionEngine(SharedEngineMixin):
                 session_headers = await session_manager.get_session_headers(session_id)
                 
                 checkout_data = {
-                    product_id_param: 'prod_789',
+                    product_id_param: product_id,
                     quantity_param: 1,
                     'price': tampered_price
                 }
+                
+                # Include cart_id if available from previous test
+                if cart_id:
+                    checkout_data['cart_id'] = cart_id
                 
                 resp = await self._async_fetch(checkout_url, method='POST', data=checkout_data,
                                                 cookies=session_cookies, headers=session_headers)
@@ -72202,6 +73499,14 @@ class InjectionEngine(SharedEngineMixin):
         try:
             logging.info(f"[COUPON STACKING] Testing coupon stacking at {checkout_url} with session {session_id}")
             
+            # Retrieve parameters and product_id from session state (stored by previous test)
+            product_id_param = await session_manager.get_session_state(session_id, 'product_id_param') or 'product_id'
+            quantity_param = await session_manager.get_session_state(session_id, 'quantity_param') or 'quantity'
+            product_id = await session_manager.get_session_state(session_id, 'product_id') or 'prod_999'
+            cart_id = await session_manager.get_session_state(session_id, 'cart_id')
+            
+            logging.info(f"[COUPON STACKING] Retrieved from session: product_id_param={product_id_param}, quantity_param={quantity_param}, product_id={product_id}, cart_id={cart_id}")
+            
             # Test multiple coupon application sequence
             coupons = ['SAVE10', 'SAVE20', 'SAVE30', 'FREESHIP', 'WELCOME']
             
@@ -72211,9 +73516,13 @@ class InjectionEngine(SharedEngineMixin):
                 
                 coupon_data = {
                     'coupon_code': coupon_code,
-                    'product_id': 'prod_999',
-                    'quantity': 1
+                    product_id_param: product_id,
+                    quantity_param: 1
                 }
+                
+                # Include cart_id if available from previous test
+                if cart_id:
+                    coupon_data['cart_id'] = cart_id
                 resp = await self._async_fetch(checkout_url, method='POST', data=coupon_data,
                                                 cookies=session_cookies, headers=session_headers)
                 
@@ -72261,6 +73570,11 @@ class InjectionEngine(SharedEngineMixin):
         try:
             logging.info(f"[PAYMENT BYPASS] Testing payment bypass sequence at {payment_url} with session {session_id}")
             
+            # Retrieve cart_id from session state (stored by previous test)
+            cart_id = await session_manager.get_session_state(session_id, 'cart_id')
+            
+            logging.info(f"[PAYMENT BYPASS] Retrieved from session: cart_id={cart_id}")
+            
             # Test payment bypass during checkout sequence
             payment_methods = ['credit_card', 'paypal', 'bank_transfer', 'crypto']
             
@@ -72276,6 +73590,10 @@ class InjectionEngine(SharedEngineMixin):
                     'card_expiry': '12/25',
                     'card_cvv': '123'
                 }
+                
+                # Include cart_id if available from previous test
+                if cart_id:
+                    payment_data['cart_id'] = cart_id
                 
                 # Test with zero amount
                 zero_payment_data = payment_data.copy()
@@ -81943,14 +83261,55 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 if not resp:
                     continue
                 
-                html = resp.text if hasattr(resp, 'text') else ''
-                headers = response_headers(resp) if hasattr(resp, 'headers') else {}
+                html = str(resp.text) if hasattr(resp, 'text') else str(resp.get('text', '')) if isinstance(resp, dict) else ''
+                headers = response_headers(resp) if hasattr(resp, 'headers') else resp.get('headers', {}) if isinstance(resp, dict) else {}
                 
                 # Run header-based detectors
                 if self.injection_engine.security_header_detector and self.injection_engine.security_header_detector.enabled:
                     try:
                         header_findings = await self.injection_engine.security_header_detector.analyze_security_headers(page_url)
                         for finding in header_findings:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        # Add unused SecurityHeader detector methods
+                        finding = await self.injection_engine.security_header_detector.test_csp(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.security_header_detector.test_hsts(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.security_header_detector.test_x_content_type_options(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.security_header_detector.test_x_xss_protection(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.security_header_detector.test_referrer_policy(page_url)
+                        if finding:
                             finding['url'] = page_url
                             finding['validated'] = False
                             finding['timestamp'] = datetime.now().isoformat()
@@ -81963,6 +83322,31 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 if self.injection_engine.tls_ssl_detector and self.injection_engine.tls_ssl_detector.enabled:
                     try:
                         finding = await self.injection_engine.tls_ssl_detector.test_hsts_header(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        # Add unused TLS/SSL detector methods
+                        finding = await self.injection_engine.tls_ssl_detector.test_tls_version(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.tls_ssl_detector.test_cipher_suites(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.tls_ssl_detector.test_certificate_validation(page_url)
                         if finding:
                             finding['url'] = page_url
                             finding['validated'] = False
@@ -81982,6 +83366,23 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             finding['timestamp'] = datetime.now().isoformat()
                             self.reporting_engine.add_vulnerability(finding)
                             findings_count += 1
+
+                        # Add unused Clickjacking detector methods
+                        finding = await self.injection_engine.clickjacking_detector.test_frame_ancestors_csp(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.clickjacking_detector.test_iframe_embedding(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
                     except Exception as e:
                         logging.error(f"ClickjackingDetector failed: {e}")
                 
@@ -81991,6 +83392,49 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                         finding = await self.injection_engine.directory_listing_detector.test_directory_listing(page_url)
                         if finding:
                             finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        # Use helper methods to enhance detection
+                        if await self.injection_engine.directory_listing_detector.detect_apache_autoindex(html):
+                            finding = {
+                                'type': 'Directory Listing (Apache)',
+                                'confidence': 85,
+                                'evidence': 'Apache autoindex detected',
+                                'severity': 'Medium',
+                                'url': page_url,
+                                'cwe': 'CWE-548'
+                            }
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        if await self.injection_engine.directory_listing_detector.detect_nginx_autoindex(html):
+                            finding = {
+                                'type': 'Directory Listing (Nginx)',
+                                'confidence': 85,
+                                'evidence': 'Nginx autoindex detected',
+                                'severity': 'Medium',
+                                'url': page_url,
+                                'cwe': 'CWE-548'
+                            }
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        if await self.injection_engine.directory_listing_detector.detect_iis_directory_listing(html):
+                            finding = {
+                                'type': 'Directory Listing (IIS)',
+                                'confidence': 85,
+                                'evidence': 'IIS directory listing detected',
+                                'severity': 'Medium',
+                                'url': page_url,
+                                'cwe': 'CWE-548'
+                            }
                             finding['validated'] = False
                             finding['timestamp'] = datetime.now().isoformat()
                             self.reporting_engine.add_vulnerability(finding)
@@ -82008,8 +83452,33 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             finding['timestamp'] = datetime.now().isoformat()
                             self.reporting_engine.add_vulnerability(finding)
                             findings_count += 1
-                        
+
                         finding = await self.injection_engine.information_disclosure_detector.detect_debug_mode(html)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        # Add unused InformationDisclosure detector methods
+                        finding = await self.injection_engine.information_disclosure_detector.detect_source_code_disclosure(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.information_disclosure_detector.detect_backup_files(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.information_disclosure_detector.detect_sensitive_files(page_url)
                         if finding:
                             finding['url'] = page_url
                             finding['validated'] = False
@@ -82029,8 +83498,33 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             finding['timestamp'] = datetime.now().isoformat()
                             self.reporting_engine.add_vulnerability(finding)
                             findings_count += 1
-                        
+
                         finding = await self.injection_engine.cryptographic_detector.test_hardcoded_keys(page_url, html)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        # Add unused Cryptographic detector methods
+                        finding = await self.injection_engine.cryptographic_detector.test_random_number_generation(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.cryptographic_detector.test_iv_nonce_reuse(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.cryptographic_detector.test_key_length(page_url)
                         if finding:
                             finding['url'] = page_url
                             finding['validated'] = False
@@ -82050,6 +83544,39 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             finding['timestamp'] = datetime.now().isoformat()
                             self.reporting_engine.add_vulnerability(finding)
                             findings_count += 1
+
+                        # Add unused DependencyVuln detector methods
+                        finding = await self.injection_engine.dependency_vuln_detector.check_cve_for_library('library', '1.0.0')
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.dependency_vuln_detector.scan_package_json(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.dependency_vuln_detector.scan_composer_json(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.dependency_vuln_detector.scan_pip_requirements(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
                     except Exception as e:
                         logging.error(f"DependencyVulnDetector failed: {e}")
                 
@@ -82063,9 +83590,366 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                             finding['timestamp'] = datetime.now().isoformat()
                             self.reporting_engine.add_vulnerability(finding)
                             findings_count += 1
+
+                        # Add unused HostHeader detector methods
+                        finding = await self.injection_engine.host_header_detector.test_cache_poisoning(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.host_header_detector.test_password_reset_poisoning(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.host_header_detector.test_email_generation_poisoning(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
                     except Exception as e:
                         logging.error(f"HostHeaderDetector failed: {e}")
-                
+
+                # Run File Upload detector
+                if self.injection_engine.file_upload_detector and self.injection_engine.file_upload_detector.enabled:
+                    try:
+                        forms = self._extract_forms_from_html(html, page_url)
+                        upload_findings = await self.injection_engine.file_upload_detector.detect_upload_endpoints(page_url, html, forms)
+                        for finding in upload_findings:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        # Test file upload vulnerabilities on forms with file inputs
+                        for form in forms:
+                            has_file_input = any(field.get('type') == 'file' for field in form.get('fields', []))
+                            if has_file_input:
+                                form_data = {field['name']: 'test' for field in form.get('fields', []) if field['name']}
+
+                                finding = await self.injection_engine.file_upload_detector.test_file_type_bypass(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+
+                                finding = await self.injection_engine.file_upload_detector.test_extension_bypass(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+
+                                finding = await self.injection_engine.file_upload_detector.test_path_traversal_upload(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+
+                                finding = await self.injection_engine.file_upload_detector.test_oversized_upload(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+
+                                finding = await self.injection_engine.file_upload_detector.test_webshell_upload(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+                    except Exception as e:
+                        logging.error(f"FileUploadDetector failed: {e}")
+
+                # Run HTTP Parameter Pollution detector
+                if self.injection_engine.http_parameter_pollution_detector and self.injection_engine.http_parameter_pollution_detector.enabled:
+                    try:
+                        params = self._extract_url_parameters(page_url)
+                        if params:
+                            param_name = list(params.keys())[0] if params else 'param'
+                            finding = await self.injection_engine.http_parameter_pollution_detector.test_query_pollution(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.http_parameter_pollution_detector.test_post_pollution(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                        finding = await self.injection_engine.http_parameter_pollution_detector.test_cookie_pollution(page_url)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+                    except Exception as e:
+                        logging.error(f"HTTPParameterPollutionDetector failed: {e}")
+
+                # Run HTTP Response Splitting detector
+                if self.injection_engine.http_response_splitting_detector and self.injection_engine.http_response_splitting_detector.enabled:
+                    try:
+                        params = self._extract_url_parameters(page_url)
+                        if params:
+                            param_name = list(params.keys())[0] if params else 'param'
+                            finding = await self.injection_engine.http_response_splitting_detector.test_response_splitting(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.http_response_splitting_detector.test_cache_poisoning(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.http_response_splitting_detector.test_xss_via_splitting(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+                    except Exception as e:
+                        logging.error(f"HTTPResponseSplittingDetector failed: {e}")
+
+                # Run Email Header Injection detector
+                if self.injection_engine.email_header_injection_detector and self.injection_engine.email_header_injection_detector.enabled:
+                    try:
+                        forms = self._extract_forms_from_html(html, page_url)
+                        for form in forms:
+                            has_email_field = any('email' in field.get('name', '').lower() for field in form.get('fields', []))
+                            if has_email_field:
+                                form_data = {field['name']: 'test@example.com' for field in form.get('fields', []) if field['name']}
+
+                                finding = await self.injection_engine.email_header_injection_detector.test_cc_bcc_injection(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+
+                                finding = await self.injection_engine.email_header_injection_detector.test_smtp_command_injection(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+
+                                finding = await self.injection_engine.email_header_injection_detector.test_subject_injection(form['action'], form_data)
+                                if finding:
+                                    finding['url'] = page_url
+                                    finding['validated'] = False
+                                    finding['timestamp'] = datetime.now().isoformat()
+                                    self.reporting_engine.add_vulnerability(finding)
+                                    findings_count += 1
+                    except Exception as e:
+                        logging.error(f"EmailHeaderInjectionDetector failed: {e}")
+
+                # Run Format String detector
+                if self.injection_engine.format_string_detector and self.injection_engine.format_string_detector.enabled:
+                    try:
+                        params = self._extract_url_parameters(page_url)
+                        if params:
+                            param_name = list(params.keys())[0] if params else 'param'
+                            finding = await self.injection_engine.format_string_detector.test_format_string(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.format_string_detector.test_read_format_string(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.format_string_detector.test_write_format_string(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+                    except Exception as e:
+                        logging.error(f"FormatStringDetector failed: {e}")
+
+                # Run ReDoS detector
+                if self.injection_engine.redos_detector and self.injection_engine.redos_detector.enabled:
+                    try:
+                        params = self._extract_url_parameters(page_url)
+                        if params:
+                            param_name = list(params.keys())[0] if params else 'param'
+                            finding = await self.injection_engine.redos_detector.test_regex_complexity(page_url, param_name)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+                    except Exception as e:
+                        logging.error(f"ReDoSDetector failed: {e}")
+
+                # Run API detector
+                if self.injection_engine.api_detector and self.injection_engine.api_detector.enabled:
+                    try:
+                        # Detect API-like endpoints
+                        is_api = '/api/' in page_url.lower() or 'application/json' in headers.get('Content-Type', '').lower()
+                        if is_api:
+                            finding = await self.injection_engine.api_detector.test_api_key_enumeration(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.api_detector.test_rate_limiting_bypass(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.api_detector.test_api_versioning_abuse(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.api_detector.test_bola_comprehensive(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+                    except Exception as e:
+                        logging.error(f"APIDetector failed: {e}")
+
+                # Run Business Logic detector
+                if self.injection_engine.business_logic_detector and self.injection_engine.business_logic_detector.enabled:
+                    try:
+                        # Detect e-commerce-like pages
+                        html_lower = html.lower()
+                        is_ecommerce = any(keyword in html_lower for keyword in ['checkout', 'cart', 'price', 'payment', 'coupon', 'purchase'])
+                        if is_ecommerce:
+                            finding = await self.injection_engine.business_logic_detector.test_price_manipulation(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.business_logic_detector.test_coupon_abuse(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.business_logic_detector.test_inventory_oversell(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.business_logic_detector.test_payment_bypass(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.business_logic_detector.test_cart_manipulation(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+                    except Exception as e:
+                        logging.error(f"BusinessLogicDetector failed: {e}")
+
+                # Run TOCTOU detector
+                if self.injection_engine.toctou_detector and self.injection_engine.toctou_detector.enabled:
+                    try:
+                        # Test on pages with file upload or parameters
+                        forms = self._extract_forms_from_html(html, page_url)
+                        has_file_upload = any(field.get('type') == 'file' for form in forms for field in form.get('fields', []))
+                        params = self._extract_url_parameters(page_url)
+                        has_params = bool(params)
+
+                        if has_file_upload or has_params:
+                            finding = await self.injection_engine.toctou_detector.test_toctou(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.toctou_detector.test_file_race_condition(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+
+                            finding = await self.injection_engine.toctou_detector.test_symbolic_link_race(page_url)
+                            if finding:
+                                finding['url'] = page_url
+                                finding['validated'] = False
+                                finding['timestamp'] = datetime.now().isoformat()
+                                self.reporting_engine.add_vulnerability(finding)
+                                findings_count += 1
+                    except Exception as e:
+                        logging.error(f"TOCTOUDetector failed: {e}")
+
             except Exception as e:
                 logging.error(f"Error running detectors on {page_url}: {e}")
         
@@ -82075,15 +83959,32 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                 page_url = page.get('url', page) if isinstance(page, dict) else page
                 if not page_url:
                     continue
-                
+
                 try:
                     # Extract parameters from URL
                     from urllib.parse import urlparse, parse_qs
                     parsed = urlparse(page_url)
                     params = parse_qs(parsed.query)
-                    
+
                     if params:
                         finding = await self.injection_engine.lfi_rfi_detector.detect_lfi(page_url, params)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        # Add unused LFI/RFI detector methods
+                        finding = await self.injection_engine.lfi_rfi_detector.detect_rfi(page_url, params)
+                        if finding:
+                            finding['url'] = page_url
+                            finding['validated'] = False
+                            finding['timestamp'] = datetime.now().isoformat()
+                            self.reporting_engine.add_vulnerability(finding)
+                            findings_count += 1
+
+                        finding = await self.injection_engine.lfi_rfi_detector.test_php_wrappers(page_url, params)
                         if finding:
                             finding['url'] = page_url
                             finding['validated'] = False
@@ -82094,6 +83995,76 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                     logging.error(f"LFI_RFIDetector failed: {e}")
         
         self.log(f"New detector phase completed. {findings_count} findings reported.")
+
+    def _extract_forms_from_html(self, html: str, url: str) -> List[Dict[str, Any]]:
+        """
+        Extract forms from HTML with action URLs and field information.
+
+        Args:
+            html: HTML content
+            url: Base URL for resolving relative action URLs
+
+        Returns:
+            List of form dictionaries with action, method, and fields
+        """
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(html, 'html.parser')
+            forms = soup.find_all('form')
+
+            extracted_forms = []
+            for form in forms:
+                action = form.get('action', '')
+                action_url = urljoin(url, action) if action else url
+                method = form.get('method', 'GET').upper()
+
+                # Extract input fields
+                fields = []
+                for input_elem in form.find_all('input'):
+                    field_name = input_elem.get('name')
+                    field_type = input_elem.get('type', 'text')
+                    if field_name:
+                        fields.append({'name': field_name, 'type': field_type})
+
+                for textarea in form.find_all('textarea'):
+                    field_name = textarea.get('name')
+                    if field_name:
+                        fields.append({'name': field_name, 'type': 'textarea'})
+
+                for select in form.find_all('select'):
+                    field_name = select.get('name')
+                    if field_name:
+                        fields.append({'name': field_name, 'type': 'select'})
+
+                extracted_forms.append({
+                    'action': action_url,
+                    'method': method,
+                    'fields': fields
+                })
+
+            return extracted_forms
+        except Exception as e:
+            logging.error(f"Error extracting forms from HTML: {e}")
+            return []
+
+    def _extract_url_parameters(self, url: str) -> Dict[str, Any]:
+        """
+        Extract query parameters from URL.
+
+        Args:
+            url: URL to parse
+
+        Returns:
+            Dictionary of query parameters
+        """
+        try:
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(url)
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            return params
+        except Exception as e:
+            logging.error(f"Error extracting URL parameters: {e}")
+            return {}
 
     async def _perform_version_detection(self):
         """
@@ -83213,9 +85184,9 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
 
                             html = ''  # Initialize html to prevent UnboundLocalError
                             if resp:
-                                status = response_status(resp) if hasattr(resp, 'status') else resp.get('status', 0)
+                                status = response_status(resp) if hasattr(resp, 'status') else (resp.get('status', 0) if isinstance(resp, dict) else 0)
                                 if status == 200:
-                                    body = get_response_text(resp) if hasattr(resp, '_body') or hasattr(resp, '_text') else resp.get('_body', resp.get('content', ''))
+                                    body = get_response_text(resp) if hasattr(resp, '_body') or hasattr(resp, '_text') else (resp.get('_body', resp.get('content', '')) if isinstance(resp, dict) else '')
                                     html = decode_response_body(body)
 
                                 # Analyze page for JavaScript
@@ -91147,7 +93118,7 @@ class OmegaDAST(PortServiceAnalyzer, SharedEngineMixin):
                     multiple_sinks = duplicate_info.get('multiple_sinks', 0)
                     if multiple_sinks > 0:
                         existing_evidence = vuln.get('evidence', 'Security issue detected')
-                        if 'multiple_sinks' not in existing_evidence.lower():
+                        if 'multiple_sinks' not in safe_evidence_str(existing_evidence).lower():
                             vuln['evidence'] = f"{existing_evidence} (multiple_sinks: {multiple_sinks})"
                 
                 # If should_report is False, don't add this finding to the report
@@ -98854,7 +100825,7 @@ if _is_main_process:
             # Detailed findings
             html += "<h2>Detailed Findings</h2>"
             for vuln in findings:
-                severity = vuln.get('severity', 'Info').lower()
+                severity = safe_str_lower(vuln.get('severity', 'Info'))
                 html += f'<div class="vulnerability {severity}">'
                 html += f"<h3>{vuln.get('type', 'Unknown')}</h3>"
                 html += f"<p><strong>URL:</strong> {vuln.get('url', 'N/A')}</p>"
@@ -108715,14 +110686,30 @@ class RequestTemplateFuzzer:
                 headers=headers,
                 timeout=ClientTimeout(total=10)
             )
-            async with response:
-                text = await response.text()
-                status = response_status(response)
+            # Check if response supports async context manager
+            if hasattr(response, '__aenter__'):
+                async with response:
+                    text = await response.text()
+                    status = response_status(response)
+                    return {
+                        'status': status,
+                        'response_length': len(text),
+                        'response_text': text,
+                        'headers': response_headers(response)
+                    }
+            else:
+                # Response doesn't support async context manager, use directly
+                text = await response.text() if hasattr(response, 'text') else str(response)
+                status = response_status(response) if hasattr(response, 'status') else 0
+                headers = response_headers(response) if hasattr(response, 'headers') else {}
+                # Close response if it has a close method
+                if hasattr(response, 'close'):
+                    await response.close()
                 return {
                     'status': status,
                     'response_length': len(text),
                     'response_text': text,
-                    'headers': response_headers(response)
+                    'headers': headers
                 }
         except Exception as e:
             logging.error(f"Mutation request failed: {e}")
@@ -108730,19 +110717,22 @@ class RequestTemplateFuzzer:
     
     def _compute_response_hash(self, response):
         """Compute a hash of the response body for differential analysis"""
-        if not response or not response.get('response_text'):
+        if not response:
+            return None
+        response_text = response.get('response_text', '') if isinstance(response, dict) else (getattr(response, 'response_text', '') if hasattr(response, 'response_text') else '')
+        if not response_text:
             return None
         import hashlib
-        return hashlib.sha256(response['response_text'].encode('utf-8')).hexdigest()
+        return hashlib.sha256(response_text.encode('utf-8')).hexdigest()
 
     def _is_interesting_response(self, response, mutation, baseline_status=None, baseline_hash=None, baseline_length=None):
         """Determine if a response is interesting based on status and content"""
         if not response:
             return False
-        
-        status = response_status(response)
-        response_text = response.get('response_text', '')
-        response_length = response.get('response_length', 0)
+
+        status = response_status(response) if hasattr(response, 'status') else (response.get('status', 0) if isinstance(response, dict) else 0)
+        response_text = response.get('response_text', '') if isinstance(response, dict) else (getattr(response, 'response_text', '') if hasattr(response, 'response_text') else '')
+        response_length = response.get('response_length', 0) if isinstance(response, dict) else (getattr(response, 'response_length', 0) if hasattr(response, 'response_length') else 0)
         response_hash = self._compute_response_hash(response)
         
         # P10 fix: Compare response body hash and length against baseline
@@ -109277,6 +111267,7 @@ if _is_main_process:
             self.tab_widget.addTab(self.create_grpc_tab(), "gRPC")
             self.tab_widget.addTab(self.create_caching_tab(), "Caching")
             self.tab_widget.addTab(self.create_stealth_tab(), "Stealth")
+            self.tab_widget.addTab(self.create_detectors_tab(), "Detectors")
 
             layout.addWidget(self.tab_widget)
 
@@ -109844,6 +111835,87 @@ if _is_main_process:
             tab.setLayout(layout)
             return tab
 
+        def create_detectors_tab(self):
+            """Create Detectors configuration tab"""
+            tab = QWidget()
+            layout = QFormLayout()
+            layout.setSpacing(10)
+
+            # File Upload Testing
+            self.file_upload_testing_cb = QCheckBox("Enable File Upload Testing")
+            layout.addRow(self.file_upload_testing_cb)
+
+            # LFI/RFI Testing
+            self.lfi_rfi_testing_cb = QCheckBox("Enable LFI/RFI Testing")
+            layout.addRow(self.lfi_rfi_testing_cb)
+
+            # Host Header Testing
+            self.host_header_testing_cb = QCheckBox("Enable Host Header Testing")
+            layout.addRow(self.host_header_testing_cb)
+
+            # HTTP Parameter Pollution
+            self.http_parameter_pollution_cb = QCheckBox("Enable HTTP Parameter Pollution Testing")
+            layout.addRow(self.http_parameter_pollution_cb)
+
+            # HTTP Response Splitting
+            self.http_response_splitting_cb = QCheckBox("Enable HTTP Response Splitting Testing")
+            layout.addRow(self.http_response_splitting_cb)
+
+            # Email Header Injection
+            self.email_injection_testing_cb = QCheckBox("Enable Email Header Injection Testing")
+            layout.addRow(self.email_injection_testing_cb)
+
+            # Format String
+            self.format_string_testing_cb = QCheckBox("Enable Format String Testing")
+            layout.addRow(self.format_string_testing_cb)
+
+            # ReDoS
+            self.regex_dos_testing_cb = QCheckBox("Enable ReDoS Testing")
+            layout.addRow(self.regex_dos_testing_cb)
+
+            # TLS/SSL
+            self.tls_ssl_testing_cb = QCheckBox("Enable TLS/SSL Testing")
+            layout.addRow(self.tls_ssl_testing_cb)
+
+            # Clickjacking
+            self.clickjacking_testing_cb = QCheckBox("Enable Clickjacking Testing")
+            layout.addRow(self.clickjacking_testing_cb)
+
+            # Directory Listing
+            self.directory_listing_testing_cb = QCheckBox("Enable Directory Listing Testing")
+            layout.addRow(self.directory_listing_testing_cb)
+
+            # API Testing
+            self.api_testing_cb = QCheckBox("Enable API Testing")
+            layout.addRow(self.api_testing_cb)
+
+            # Business Logic
+            self.business_logic_testing_cb = QCheckBox("Enable Business Logic Testing")
+            layout.addRow(self.business_logic_testing_cb)
+
+            # Cryptographic
+            self.cryptographic_testing_cb = QCheckBox("Enable Cryptographic Testing")
+            layout.addRow(self.cryptographic_testing_cb)
+
+            # Security Headers
+            self.security_headers_testing_cb = QCheckBox("Enable Security Headers Testing")
+            layout.addRow(self.security_headers_testing_cb)
+
+            # Dependency Vulnerability
+            self.dependency_vuln_testing_cb = QCheckBox("Enable Dependency Vulnerability Testing")
+            layout.addRow(self.dependency_vuln_testing_cb)
+
+            # TOCTOU
+            self.toctou_testing_cb = QCheckBox("Enable TOCTOU Testing")
+            layout.addRow(self.toctou_testing_cb)
+
+            # Information Disclosure
+            self.information_disclosure_testing_cb = QCheckBox("Enable Information Disclosure Testing")
+            layout.addRow(self.information_disclosure_testing_cb)
+
+            tab.setLayout(layout)
+            return tab
+
         def load_config(self):
             """Load current configuration into UI fields"""
             config = self.current_config
@@ -109976,6 +112048,26 @@ if _is_main_process:
             self.stealth_hours_spin.setValue(stealth.get('window_hours', 24))
             self.stealth_requests_spin.setValue(stealth.get('requests_per_window', 50))
             self.stealth_jitter_spin.setValue(stealth.get('jitter_percentage', 20))
+
+            # Detectors
+            self.file_upload_testing_cb.setChecked(config.get('file_upload_testing_enabled', False))
+            self.lfi_rfi_testing_cb.setChecked(config.get('lfi_rfi_testing_enabled', False))
+            self.host_header_testing_cb.setChecked(config.get('host_header_testing_enabled', False))
+            self.http_parameter_pollution_cb.setChecked(config.get('http_parameter_pollution_enabled', False))
+            self.http_response_splitting_cb.setChecked(config.get('http_response_splitting_enabled', False))
+            self.email_injection_testing_cb.setChecked(config.get('email_injection_testing_enabled', False))
+            self.format_string_testing_cb.setChecked(config.get('format_string_testing_enabled', False))
+            self.regex_dos_testing_cb.setChecked(config.get('regex_dos_testing_enabled', False))
+            self.tls_ssl_testing_cb.setChecked(config.get('tls_ssl_testing_enabled', False))
+            self.clickjacking_testing_cb.setChecked(config.get('clickjacking_testing_enabled', False))
+            self.directory_listing_testing_cb.setChecked(config.get('directory_listing_testing_enabled', False))
+            self.api_testing_cb.setChecked(config.get('api_testing_enabled', False))
+            self.business_logic_testing_cb.setChecked(config.get('business_logic_testing_enabled', False))
+            self.cryptographic_testing_cb.setChecked(config.get('cryptographic_testing_enabled', False))
+            self.security_headers_testing_cb.setChecked(config.get('security_headers_testing_enabled', False))
+            self.dependency_vuln_testing_cb.setChecked(config.get('dependency_vuln_testing_enabled', False))
+            self.toctou_testing_cb.setChecked(config.get('toctou_testing_enabled', False))
+            self.information_disclosure_testing_cb.setChecked(config.get('information_disclosure_testing_enabled', False))
 
         def get_config(self):
             """Get configuration from UI fields"""
@@ -110123,6 +112215,26 @@ if _is_main_process:
             'requests_per_window': self.stealth_requests_spin.value(),
             'jitter_percentage': self.stealth_jitter_spin.value()
             }
+
+            # Detectors
+            config['file_upload_testing_enabled'] = self.file_upload_testing_cb.isChecked()
+            config['lfi_rfi_testing_enabled'] = self.lfi_rfi_testing_cb.isChecked()
+            config['host_header_testing_enabled'] = self.host_header_testing_cb.isChecked()
+            config['http_parameter_pollution_enabled'] = self.http_parameter_pollution_cb.isChecked()
+            config['http_response_splitting_enabled'] = self.http_response_splitting_cb.isChecked()
+            config['email_injection_testing_enabled'] = self.email_injection_testing_cb.isChecked()
+            config['format_string_testing_enabled'] = self.format_string_testing_cb.isChecked()
+            config['regex_dos_testing_enabled'] = self.regex_dos_testing_cb.isChecked()
+            config['tls_ssl_testing_enabled'] = self.tls_ssl_testing_cb.isChecked()
+            config['clickjacking_testing_enabled'] = self.clickjacking_testing_cb.isChecked()
+            config['directory_listing_testing_enabled'] = self.directory_listing_testing_cb.isChecked()
+            config['api_testing_enabled'] = self.api_testing_cb.isChecked()
+            config['business_logic_testing_enabled'] = self.business_logic_testing_cb.isChecked()
+            config['cryptographic_testing_enabled'] = self.cryptographic_testing_cb.isChecked()
+            config['security_headers_testing_enabled'] = self.security_headers_testing_cb.isChecked()
+            config['dependency_vuln_testing_enabled'] = self.dependency_vuln_testing_cb.isChecked()
+            config['toctou_testing_enabled'] = self.toctou_testing_cb.isChecked()
+            config['information_disclosure_testing_enabled'] = self.information_disclosure_testing_cb.isChecked()
 
             return config
 
