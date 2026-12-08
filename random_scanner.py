@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ULTRA-DAST v22.5 – The Unstoppable Pentester Platform
+ULTRA-DAST v22.6 – The Unstoppable Pentester Platform
 Full implementation with async engine, advanced evasion, second-order injection,
 race conditions, request smuggling, WebSocket/gRPC fuzzing, CVSS 4.0, Burp XML,
 JIRA/Slack alerts, multi‑tab GUI, proxy mode, FP learning, and more.
@@ -12539,11 +12539,11 @@ class NegativeControlFramework:
         if not self.enabled:
             # Control payload testing disabled - proceed without validation
             return vuln
-        
-        vuln_type = vuln.get('type')
+
+        vuln_type = safe_str_lower(vuln.get('type', ''))
         if not vuln_type:
             return vuln
-        
+
         control_payload = self.get_control_payload(vuln_type)
         if not control_payload:
             logging.info(f"[CONTROL] No control payload available for {vuln_type} - proceeding without control comparison")
@@ -17289,40 +17289,43 @@ class DynamicPayloadGenerator:
     def _determine_injection_context(self, vuln_type, payload, environment):
         """
         Determine the injection context for context-aware obfuscation.
-        
+
         Args:
             vuln_type: Type of vulnerability (XSS, SQLi, etc.)
             payload: The payload being tested
             environment: Detected environment information
-        
+
         Returns:
             str: Context string (json, html, js, url, css, sql, param)
         """
+        # Ensure vuln_type is a string
+        vuln_type = safe_str_lower(vuln_type)
+
         # JSON context detection
-        if vuln_type in ['XSS', 'SQLi'] and environment.get('content_type', '').startswith('application/json'):
+        if vuln_type in ['xss', 'sqli'] and environment.get('content_type', '').startswith('application/json'):
             return 'json'
-        
+
         # HTML context detection
-        if vuln_type == 'XSS':
+        if vuln_type == 'xss':
             if '<script' in payload.lower() or 'alert(' in payload.lower():
                 return 'html'
             if environment.get('content_type', '').startswith('text/html'):
                 return 'html'
         
         # JavaScript context detection
-        if vuln_type == 'XSS' and any(js_pattern in payload.lower() for js_pattern in ['document.', 'window.', 'alert(']):
+        if vuln_type == 'xss' and any(js_pattern in payload.lower() for js_pattern in ['document.', 'window.', 'alert(']):
             return 'js'
-        
+
         # URL context detection
-        if vuln_type == 'OpenRedirect' or 'javascript:' in payload.lower():
+        if vuln_type == 'openredirect' or 'javascript:' in payload.lower():
             return 'url'
-        
+
         # CSS context detection
-        if vuln_type == 'XSS' and any(css_pattern in payload.lower() for css_pattern in ['expression(', 'style=', 'css(']):
+        if vuln_type == 'xss' and any(css_pattern in payload.lower() for css_pattern in ['expression(', 'style=', 'css(']):
             return 'css'
-        
+
         # SQL context detection
-        if vuln_type == 'SQLi':
+        if vuln_type == 'sqli':
             return 'sql'
         
         # Default to parameter context
@@ -35826,13 +35829,13 @@ class FP_Database:
         url_signature = f"{parsed_url.netloc}{parsed_url.path}"  # Include domain
         
         # Get parameter name
-        parameter = vuln.get('parameter', '')
+        parameter = safe_str_lower(vuln.get('parameter', ''))
         
         # Get DOM context if available
-        dom_context = vuln.get('dom_context', '')
+        dom_context = safe_str_lower(vuln.get('dom_context', ''))
         
         # Create a normalized string for hashing with domain
-        normalized_string = f"{vuln['type']}|{url_signature}|{parameter}|{dom_context}".lower().strip()
+        normalized_string = f"{safe_str_lower(vuln['type'])}|{url_signature}|{parameter}|{dom_context}".strip()
         
         # Generate hash
         hash_obj = hashlib.sha256(normalized_string.encode())
@@ -35916,17 +35919,17 @@ class FP_Database:
                 url_signature = f"{url_signature}?{','.join(query_keys)}"
 
         # Get vulnerability type
-        vuln_type = vuln['type']
+        vuln_type = safe_str_lower(vuln['type'])
 
         # Get parameter name if available
-        parameter = vuln.get('parameter', '')
+        parameter = safe_str_lower(vuln.get('parameter', ''))
 
         # Get payload for family classification
-        payload = vuln.get('payload', '')
+        payload = safe_str_lower(vuln.get('payload', ''))
 
         # Get error string for SQLi error-based classification (Issue B23)
         error_string = None
-        if 'sqli' in vuln_type.lower():
+        if 'sqli' in vuln_type:
             # Extract error string from evidence or full_evidence for SQLi
             evidence = vuln.get('evidence', '')
             full_evidence = vuln.get('full_evidence', '')
@@ -36112,7 +36115,7 @@ class FP_Database:
         # Parameter-specific suppression: Mark parameter as FP with scoping if requested
         # This is done outside the lock to avoid deadlock
         if mark_parameter and vuln.get('parameter'):
-            await self.mark_parameter_fp(vuln['parameter'], url=vuln.get('url'), vuln_type=vuln.get('type'))
+            await self.mark_parameter_fp(vuln['parameter'], url=vuln.get('url'), vuln_type=safe_str_lower(vuln.get('type', '')))
     
     def _flush_batch(self):
         """Flush pending inserts to database. Caller must already hold self.lock."""
@@ -41587,10 +41590,10 @@ class ValidationEngine(SharedEngineMixin):
         return results
 
     async def validate_finding(self, vuln):
-        vuln_type = vuln.get('type', '')
+        vuln_type = safe_str_lower(vuln.get('type', ''))
         url = vuln.get('url', '')
-        parameter = vuln.get('parameter', '')
-        original_payload = vuln.get('payload', '')
+        parameter = safe_str_lower(vuln.get('parameter', ''))
+        original_payload = safe_str_lower(vuln.get('payload', ''))
         original_confidence = vuln.get('confidence', 0)
         
         # Generate signature for deduplication
@@ -42235,11 +42238,15 @@ class ValidationEngine(SharedEngineMixin):
             return {'passed': False, 'error': str(e)}
     async def _validate_manual_exploitation(self, vuln, url, parameter, vuln_type):
         try:
+            # Ensure vuln_type is a string
+            vuln_type = safe_str_lower(vuln_type)
+            parameter = safe_str_lower(parameter)
+
             session = self._get_fresh_session()
             if session is None:
                 logging.warning("Session is None in _validate_manual_exploitation")
                 return {'passed': False, 'error': 'Session unavailable'}
-            
+
             # Session-Based Marker Reuse - use single marker per session with parameter/type suffix
             parameter_suffix = parameter.replace('/', '_').replace('=', '_') if parameter else 'noparam'
             type_suffix = vuln_type.replace(' ', '_').replace('/', '_')
@@ -43114,12 +43121,15 @@ class ValidationEngine(SharedEngineMixin):
     async def _perform_dry_run_check(self, url, vuln_type):
         """Perform dry-run heuristic before state-changing operations"""
         try:
+            # Ensure vuln_type is a string
+            vuln_type = safe_str_lower(vuln_type)
+
             session = self._get_fresh_session()
             if session is None:
                 logging.warning("Session is None in _perform_dry_run_check, skipping dry-run check")
                 return {'safe_to_proceed': True, 'reason': 'Session unavailable, proceeding with caution'}
             # Check cart/status endpoint for race condition testing
-            if 'race' in vuln_type.lower() or 'concurrency' in vuln_type.lower():
+            if 'race' in vuln_type or 'concurrency' in vuln_type:
                 status_url = url.replace('/purchase', '/cart/status').replace('/buy', '/cart/status')
                 try:
                     async with session.get(status_url, timeout=DEFAULT_HEALTH_CHECK_TIMEOUT) as resp:
@@ -43409,6 +43419,9 @@ class ValidationEngine(SharedEngineMixin):
 
     def _extract_cart_id(self, url, parameter):
         """Extract cart ID from URL or parameter"""
+        # Ensure parameter is a string
+        parameter = safe_str_lower(parameter)
+
         # Try to extract from URL path
         path_parts = urlparse(url).path.split('/')
         for part in path_parts:
@@ -43417,10 +43430,10 @@ class ValidationEngine(SharedEngineMixin):
                 cart_index = path_parts.index(part)
                 if cart_index + 1 < len(path_parts):
                     return path_parts[cart_index + 1]
-        
+
         # Try to extract from parameter
         if parameter:
-            if 'cart' in parameter.lower():
+            if 'cart' in parameter:
                 # Extract ID from parameter value
                 import re
                 cart_match = re.search(r'cart[_\s]?id[=:]\s*([a-zA-Z0-9_-]+)', parameter, re.IGNORECASE)
@@ -45122,17 +45135,17 @@ class SurgicalModeOrchestrator(ScannerComponent):
         }
         
         for finding in findings:
-            vuln_type = finding.get('type', '')
+            vuln_type = safe_str_lower(finding.get('type', ''))
             confidence = finding.get('confidence', 0)
-            
+
             # Critical classification
-            if any(crit_type.lower() in vuln_type.lower() for crit_type in self.critical_vulnerability_types):
+            if any(crit_type.lower() in vuln_type for crit_type in self.critical_vulnerability_types):
                 if confidence >= 70:  # High confidence critical findings
                     prioritized['critical'].append(finding)
                 else:
                     prioritized['medium_priority'].append(finding)
             # Low priority classification
-            elif any(low_type.lower() in vuln_type.lower() for low_type in self.low_priority_types):
+            elif any(low_type.lower() in vuln_type for low_type in self.low_priority_types):
                 prioritized['low_priority'].append(finding)
             else:
                 prioritized['medium_priority'].append(finding)
@@ -46889,24 +46902,28 @@ class XSSContextClassifier:
     def _classify_payload_family(payload: str, vuln_type: str, error_string: str = None) -> str:
         """
         Classify a payload into its family for deduplication purposes.
-        
+
         Groups similar payloads together so that multiple occurrences of the same
         vulnerability type on the same parameter are reported as a single finding.
-        
+
         For SQLi, also considers error strings for deduplication when multiple
         error messages are detected (Issue B23).
-        
+
         Args:
             payload: The payload string to classify
             vuln_type: The vulnerability type (XSS, SQLi, etc.)
             error_string: Optional error string for SQLi error-based classification
-            
+
         Returns:
             str: The payload family identifier
         """
+        # Ensure vuln_type and payload are strings
+        vuln_type = safe_str_lower(vuln_type)
+        payload = safe_str_lower(payload)
+
         payload_lower = payload.lower()
-        
-        if 'xss' in vuln_type.lower():
+
+        if 'xss' in vuln_type:
             # XSS payload families - check for tags first before event handlers
             if '<script' in payload_lower:
                 return 'script_tag'
@@ -65319,7 +65336,12 @@ class InjectionEngine(SharedEngineMixin):
             logging.error(f"Multiprocessing payload test error: {e}")
             return []
         finally:
-            # Issue U6 fix: Cancel watchdog task with timeout to prevent hanging
+            # Stop watchdog FIRST by setting scan_running = False (before cancelling the task)
+            # This prevents deadlock where watchdog waits for scan_running=False but shutdown() is called after waiting for watchdog
+            if hasattr(self, 'multiprocessing_scanner'):
+                self.multiprocessing_scanner.scan_running = False
+
+            # Then cancel watchdog task with timeout to prevent hanging
             if 'watchdog_task' in locals():
                 watchdog_task.cancel()
                 try:
@@ -65329,7 +65351,7 @@ class InjectionEngine(SharedEngineMixin):
                 except asyncio.CancelledError:
                     pass
 
-            # Ensure multiprocessing scanner is properly shut down
+            # Finally, shut down the multiprocessing scanner
             if hasattr(self, 'multiprocessing_scanner'):
                 self.multiprocessing_scanner.shutdown()
     
@@ -99050,7 +99072,7 @@ if _is_main_process:
     class MainWindow(QMainWindow):
         def __init__(self):
             QMainWindow.__init__(self)
-            self.setWindowTitle("UltraDAST v22.5 – Unstoppable Pentester")
+            self.setWindowTitle("UltraDAST v22.6 – Unstoppable Pentester")
             self.resize(1600, 1000)
             # Set reasonable minimum size constraints (no maximum for full adjustability)
             self.setMinimumSize(1200, 800)
@@ -107610,11 +107632,14 @@ class WordlistFuzzer:
             'user_data': ['username', 'email', 'profile', 'account'],
             'sensitive_data': ['ssn', 'credit card', 'password', 'secret']
         }
-        
+
+        # Ensure parameter_name is a string
+        parameter_name = safe_str_lower(parameter_name)
+
         text_lower = text.lower()
-        
+
         # Check if parameter is an ID parameter
-        if parameter_name.lower() in ['id', 'user_id', 'user', 'account_id', 'profile_id']:
+        if parameter_name in ['id', 'user_id', 'user', 'account_id', 'profile_id']:
             # Check for user data exposure
             for indicator in idor_indicators['user_data']:
                 if indicator in text_lower:
@@ -108632,11 +108657,14 @@ class GeneticFuzzer:
             'user_data': ['username', 'email', 'profile', 'account'],
             'sensitive_data': ['ssn', 'credit card', 'password', 'secret']
         }
-        
+
+        # Ensure parameter_name is a string
+        parameter_name = safe_str_lower(parameter_name)
+
         text_lower = text.lower()
-        
+
         # Check if parameter is an ID parameter
-        if parameter_name.lower() in ['id', 'user_id', 'user', 'account_id', 'profile_id', 'genetic_param']:
+        if parameter_name in ['id', 'user_id', 'user', 'account_id', 'profile_id', 'genetic_param']:
             # Check for user data exposure
             for indicator in idor_indicators['user_data']:
                 if indicator in text_lower:
