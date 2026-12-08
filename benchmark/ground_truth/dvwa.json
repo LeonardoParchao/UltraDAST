@@ -1,0 +1,127 @@
+{
+  "application": "Damn Vulnerable Web App (DVWA)",
+  "version": "v1.10",
+  "description": "DVWA is a PHP/MySQL web application that is damn vulnerable",
+  "vulnerabilities": [
+    {
+      "id": "DVWA-001",
+      "type": "SQL Injection",
+      "subtype": "error-based",
+      "url": "http://localhost/vulnerabilities/sqli/",
+      "parameter": "id",
+      "payload": "' OR 1=1--",
+      "severity": "high",
+      "cwe": "CWE-89",
+      "exploitable": true,
+      "evidence": "MySQL syntax error in response"
+    },
+    {
+      "id": "DVWA-002",
+      "type": "SQL Injection",
+      "subtype": "blind-boolean",
+      "url": "http://localhost/vulnerabilities/sqli_blind/",
+      "parameter": "id",
+      "payload": "' AND 1=1--",
+      "severity": "high",
+      "cwe": "CWE-89",
+      "exploitable": true,
+      "evidence": "Response differs based on condition"
+    },
+    {
+      "id": "DVWA-003",
+      "type": "XSS",
+      "subtype": "reflected",
+      "url": "http://localhost/vulnerabilities/xss_r/",
+      "parameter": "name",
+      "payload": "<script>alert(1)</script>",
+      "severity": "medium",
+      "cwe": "CWE-79",
+      "exploitable": true,
+      "evidence": "Payload reflected in response"
+    },
+    {
+      "id": "DVWA-004",
+      "type": "XSS",
+      "subtype": "stored",
+      "url": "http://localhost/vulnerabilities/xss_s/",
+      "parameter": "message",
+      "payload": "<script>alert(1)</script>",
+      "severity": "medium",
+      "cwe": "CWE-79",
+      "exploitable": true,
+      "evidence": "Script executes when message is viewed"
+    },
+    {
+      "id": "DVWA-005",
+      "type": "Command Injection",
+      "subtype": "unix",
+      "url": "http://localhost/vulnerabilities/exec/",
+      "parameter": "ip",
+      "payload": "127.0.0.1; cat /etc/passwd",
+      "severity": "high",
+      "cwe": "CWE-77",
+      "exploitable": true,
+      "evidence": "Command output in response"
+    },
+    {
+      "id": "DVWA-006",
+      "type": "Path Traversal",
+      "subtype": "unix",
+      "url": "http://localhost/vulnerabilities/fi/",
+      "parameter": "page",
+      "payload": "../../../etc/passwd",
+      "severity": "high",
+      "cwe": "CWE-22",
+      "exploitable": true,
+      "evidence": "root:x:0:0:root:/root:/bin/bash"
+    },
+    {
+      "id": "DVWA-007",
+      "type": "CSRF",
+      "subtype": "token-bypass",
+      "url": "http://localhost/vulnerabilities/csrf/",
+      "parameter": "password_new",
+      "payload": "password123",
+      "severity": "medium",
+      "cwe": "CWE-352",
+      "exploitable": true,
+      "evidence": "Password changed without CSRF token"
+    },
+    {
+      "id": "DVWA-008",
+      "type": "Authentication Bypass",
+      "subtype": "brute-force",
+      "url": "http://localhost/vulnerabilities/brute/",
+      "parameter": "username",
+      "payload": "admin",
+      "severity": "high",
+      "cwe": "CWE-307",
+      "exploitable": true,
+      "evidence": "Weak password allows brute force"
+    },
+    {
+      "id": "DVWA-009",
+      "type": "Insecure Direct Object Reference",
+      "subtype": "IDOR",
+      "url": "http://localhost/vulnerabilities/idor/",
+      "parameter": "user_id",
+      "payload": "2",
+      "severity": "high",
+      "cwe": "CWE-639",
+      "exploitable": true,
+      "evidence": "Can access another user's data"
+    },
+    {
+      "id": "DVWA-010",
+      "type": "File Upload",
+      "subtype": "bypass",
+      "url": "http://localhost/vulnerabilities/upload/",
+      "parameter": "uploaded",
+      "payload": "shell.php",
+      "severity": "high",
+      "cwe": "CWE-434",
+      "exploitable": true,
+      "evidence": "PHP file uploaded and executed"
+    }
+  ]
+}
